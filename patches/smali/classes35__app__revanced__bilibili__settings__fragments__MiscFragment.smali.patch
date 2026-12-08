@@ -1,0 +1,11 @@
+--- a/classes35/app/revanced/bilibili/settings/fragments/MiscFragment.smali
++++ b/classes35/app/revanced/bilibili/settings/fragments/MiscFragment.smali
+@@ -710,6 +710,8 @@
+     .line 105
+     invoke-virtual {p0, p1, p2}, Lkofua/MFY;->eZX(Ljava/lang/String;[Lkofua/Jcmb;)V
+ 
++    invoke-static {p0}, Lapp/revanced/bilibili/ext/SettingsUiInjector;->onMisc(Lkofua/MFY;)V
++
+     .line 106
+     .line 107
+     .line 108

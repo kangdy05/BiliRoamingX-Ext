@@ -22,22 +22,20 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import kofua.Lhv;
-import kofua.NYib;
-import kofua.Uyu;
-import kofua.Vlw;
-import kofua.Zbrb;
-import kofua.fTeb;
-import kofua.kxob;
-import kofua.pyS;
-import kofua.tNV;
-import kofua.wro;
+import kofua.Dzs;
+import kofua.Jcmb;
+import kofua.dHH;
+import kofua.eJT;
+import kofua.fdqb;
+import kofua.jnjb;
+import kofua.xbr;
+import kofua.xjlb;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Enhanced OpenAI-compatible AI API subtitle translator.
- * Uses BiliRoamingX's built-in AISettingsFragment configuration (DeepSeek/OpenAI/Gemini/Custom),
+ * Enhanced OpenAI-compatible AI API subtitle translator + shared AI client/config resolver.
+ * Uses BiliRoamingX 1.28.7's built-in AISettingsFragment configuration (DeepSeek/OpenAI/Gemini/Custom),
  * adds chunked parallel batching (50 lines/batch, 3 concurrent), <think> stripping,
  * automatic response_format fallback, and multi-language (EN/JA/KO/etc.) support.
  */
@@ -62,8 +60,8 @@ public final class AiSubtitleHook {
             + "2. Preserve every integer id 1-to-1; do not merge, split, omit, or add ids.\n"
             + "3. Keep translations concise and idiomatic for on-screen video subtitles.";
 
-    private static final Pattern THINK_PATTERN = Pattern.compile("(?is)<think>.*?</think>\\s*");
-    private static final Pattern FENCE_PATTERN = Pattern.compile("(?s)^```(?:json)?\\s*(.*?)\\s*```$");
+    public static final Pattern THINK_PATTERN = Pattern.compile("(?is)<think>.*?</think>\\s*");
+    public static final Pattern FENCE_PATTERN = Pattern.compile("(?s)^```(?:json)?\\s*(.*?)\\s*```$");
 
     private static final ExecutorService sExecutor = Executors.newFixedThreadPool(MAX_CONCURRENCY, new ThreadFactory() {
         private final AtomicInteger seq = new AtomicInteger(1);
@@ -75,10 +73,72 @@ public final class AiSubtitleHook {
         }
     });
 
+    /** Resolved active AI provider settings shared by Subtitle Translation & AI SponsorBlock. */
+    public static final class AiConfig {
+        public final String providerName;
+        public final String endpoint;
+        public final String apiKey;
+        public final String model;
+        public final Dzs mode;
+
+        public AiConfig(String providerName, String endpoint, String apiKey, String model, Dzs mode) {
+            this.providerName = providerName == null ? "" : providerName;
+            this.endpoint = endpoint == null ? "" : endpoint;
+            this.apiKey = apiKey == null ? "" : apiKey;
+            this.model = model == null ? "" : model;
+            this.mode = mode;
+        }
+
+        public boolean isReady() {
+            return !endpoint.isEmpty() && !apiKey.isEmpty() && !model.isEmpty();
+        }
+    }
+
     private AiSubtitleHook() {}
 
     /**
-     * Called from EUcb.zyob(String) when subtitle_translate_server == "ai".
+     * Resolves the currently selected AI provider from BiliRoamingX 1.28.7's ai_provider_configs.
+     */
+    public static AiConfig resolveAiConfig() {
+        try {
+            String rawCfg = null;
+            if (ExtPrefs.prefs() != null) {
+                rawCfg = ExtPrefs.prefs().getString("ai_provider_configs", null);
+                if (rawCfg == null || rawCfg.isEmpty()) {
+                    rawCfg = ExtPrefs.prefs().getString("ai_config", null);
+                }
+            }
+            if ((rawCfg == null || rawCfg.isEmpty()) && jnjb.eZX != null) {
+                Object obj = jnjb.eZX.BN();
+                if (obj instanceof String) rawCfg = (String) obj;
+            }
+            if (rawCfg != null && !rawCfg.isEmpty()) {
+                xbr parsed = xjlb.BN(rawCfg);
+                if (parsed != null && parsed.BN != null && parsed.BN.eZX != null) {
+                    fdqb cfg = parsed.BN;
+                    for (Object o : cfg.eZX) {
+                        if (!(o instanceof eJT)) continue;
+                        eJT p = (eJT) o;
+                        if (cfg.jAJ != null && cfg.jAJ.equals(p.BN)) {
+                            return new AiConfig(
+                                    p.eZX != null ? p.eZX : p.BN,
+                                    normalizeEndpoint(p.vuD),
+                                    p.kycb != null ? p.kycb.trim() : "",
+                                    p.NNp != null ? p.NNp.trim() : "",
+                                    p.FWH
+                            );
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            ExtPrefs.logE("resolveAiConfig error", t);
+        }
+        return null;
+    }
+
+    /**
+     * Called from KYA.Zed(String) when subtitle_translate_server == "ai".
      * Returns translated lines matching input size, or empty list on failure.
      */
     public static List<String> translateSubtitles(List<String> lines) {
@@ -86,41 +146,10 @@ public final class AiSubtitleHook {
             return Collections.emptyList();
         }
         try {
-            String endpoint = "";
-            String apiKey = "";
-            String model = "";
-            kxob mode = kxob.JQF;
-
-            // Read directly from SharedPreferences first so it works regardless of account gating
-            String rawCfg = ExtPrefs.prefs() != null ? ExtPrefs.prefs().getString("ai_config", null) : null;
-            if (rawCfg != null && !rawCfg.isEmpty()) {
-                Zbrb parsed = wro.iHvb(rawCfg);
-                if (parsed != null && parsed.iHvb != null && parsed.iHvb.KHF != null) {
-                    fTeb fteb = parsed.iHvb;
-                    for (Uyu uyu : fteb.KHF) {
-                        if (uyu != null && fteb.JQF != null && fteb.JQF.equals(uyu.iHvb)) {
-                            endpoint = normalizeEndpoint(uyu.bitb);
-                            apiKey = uyu.BTn != null ? uyu.BTn.trim() : "";
-                            model = uyu.zIf != null ? uyu.zIf.trim() : "";
-                            mode = uyu.moL;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (endpoint.isEmpty() || apiKey.isEmpty() || model.isEmpty()) {
-                tNV cfg = Lhv.iHvb();
-                if (cfg != null) {
-                    if (endpoint.isEmpty()) endpoint = normalizeEndpoint(cfg.JQF);
-                    if (apiKey.isEmpty() && cfg.KHF != null) apiKey = cfg.KHF.trim();
-                    if (model.isEmpty() && cfg.bitb != null) model = cfg.bitb.trim();
-                    if (mode == null) mode = cfg.BTn;
-                }
-            }
-
-            if (endpoint.isEmpty() || apiKey.isEmpty() || model.isEmpty()) {
+            AiConfig cfg = resolveAiConfig();
+            if (cfg == null || !cfg.isReady()) {
                 ExtPrefs.logI("AI subtitle config incomplete (endpoint/apiKey/model missing)");
-                ExtPrefs.toastLong("请先在「AI API 与提示词配置」中填写 API 密钥和模型");
+                ExtPrefs.toastLong("请先在「AI API 配置」中填写 API 密钥和模型");
                 return Collections.emptyList();
             }
 
@@ -128,14 +157,14 @@ public final class AiSubtitleHook {
             String title = "";
             String part = "";
             try {
-                Vlw ctx = NYib.iHvb();
+                Jcmb ctx = dHH.BN();
                 if (ctx != null) {
-                    if (ctx.iHvb instanceof String) title = (String) ctx.iHvb;
-                    if (ctx.JQF instanceof String) part = (String) ctx.JQF;
+                    if (ctx.BN instanceof String) title = (String) ctx.BN;
+                    if (ctx.jAJ instanceof String) part = (String) ctx.jAJ;
                 }
             } catch (Throwable ignored) {}
 
-            return translateAllBatches(endpoint, apiKey, model, mode, userPrompt, title, part, lines);
+            return translateAllBatches(cfg.endpoint, cfg.apiKey, cfg.model, cfg.mode, userPrompt, title, part, lines);
         } catch (Throwable t) {
             ExtPrefs.logE("AI subtitle translation failed", t);
             return Collections.emptyList();
@@ -147,7 +176,7 @@ public final class AiSubtitleHook {
             final String endpoint,
             final String apiKey,
             final String model,
-            final kxob mode,
+            final Dzs mode,
             final String userPrompt,
             final String videoTitle,
             final String partTitle,
@@ -195,7 +224,7 @@ public final class AiSubtitleHook {
             String endpoint,
             String apiKey,
             String model,
-            kxob mode,
+            Dzs mode,
             String userPrompt,
             String videoTitle,
             String partTitle,
@@ -219,26 +248,15 @@ public final class AiSubtitleHook {
                 + "\n\nvideo_context_json:\n" + ctxJson.toString()
                 + "\n\nsubtitles_json:\n" + subJson.toString();
 
-        // Try configured response_format first, fallback to json_object / none if server returns 400/422
         String rfMode = resolveFormatMode(mode);
-        String rawResponse = null;
-        try {
-            rawResponse = callChatCompletions(endpoint, apiKey, model, userContent, rfMode);
-        } catch (HttpStatusException e) {
-            if ((e.code == 400 || e.code == 422) && !"none".equals(rfMode)) {
-                rawResponse = callChatCompletions(endpoint, apiKey, model, userContent, "none");
-            } else {
-                throw e;
-            }
-        }
+        String rawResponse = callChatWithFallback(endpoint, apiKey, model, SYSTEM_PROMPT, userContent, rfMode, 0.2, READ_TIMEOUT_MS);
 
         List<String> parsed = parseTranslations(rawResponse, batch);
         if (parsed != null && parsed.size() == batch.size()) {
             return parsed;
         }
-        // Retry once without response_format if parsing failed
         if (!"none".equals(rfMode)) {
-            rawResponse = callChatCompletions(endpoint, apiKey, model, userContent, "none");
+            rawResponse = callChatCompletions(endpoint, apiKey, model, SYSTEM_PROMPT, userContent, "none", 0.2, READ_TIMEOUT_MS);
             parsed = parseTranslations(rawResponse, batch);
             if (parsed != null && parsed.size() == batch.size()) {
                 return parsed;
@@ -247,20 +265,43 @@ public final class AiSubtitleHook {
         throw new IOException("AI returned unparseable subtitle JSON");
     }
 
-    private static String callChatCompletions(
+    /** Shared chat completions caller with automatic HTTP 400/422 response_format downgrade. */
+    public static String callChatWithFallback(
             String endpoint,
             String apiKey,
             String model,
+            String systemPrompt,
             String userContent,
-            String rfMode) throws Exception {
+            String rfMode,
+            double temperature,
+            int readTimeoutMs) throws Exception {
+        try {
+            return callChatCompletions(endpoint, apiKey, model, systemPrompt, userContent, rfMode, temperature, readTimeoutMs);
+        } catch (HttpStatusException e) {
+            if ((e.code == 400 || e.code == 422) && !"none".equals(rfMode)) {
+                return callChatCompletions(endpoint, apiKey, model, systemPrompt, userContent, "none", temperature, readTimeoutMs);
+            }
+            throw e;
+        }
+    }
+
+    public static String callChatCompletions(
+            String endpoint,
+            String apiKey,
+            String model,
+            String systemPrompt,
+            String userContent,
+            String rfMode,
+            double temperature,
+            int readTimeoutMs) throws Exception {
         JSONObject body = new JSONObject();
         body.put("model", model);
-        body.put("temperature", 0.2);
+        body.put("temperature", temperature);
 
         JSONArray messages = new JSONArray();
         JSONObject sysMsg = new JSONObject();
         sysMsg.put("role", "system");
-        sysMsg.put("content", SYSTEM_PROMPT);
+        sysMsg.put("content", systemPrompt);
         messages.put(sysMsg);
 
         JSONObject usrMsg = new JSONObject();
@@ -281,7 +322,7 @@ public final class AiSubtitleHook {
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setReadTimeout(readTimeoutMs);
             conn.setRequestProperty("Authorization", "Bearer " + apiKey);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("Accept", "application/json");
@@ -311,30 +352,33 @@ public final class AiSubtitleHook {
         }
     }
 
-    public static List<String> parseTranslations(String content, List<String> fallback) {
-        if (content == null) return null;
+    /** Strips <think> blocks, markdown fences, and isolates the primary JSON object/array. */
+    public static String extractJsonPayload(String content) {
+        if (content == null) return "";
         String cleaned = THINK_PATTERN.matcher(content).replaceAll("").trim();
         Matcher fm = FENCE_PATTERN.matcher(cleaned);
         if (fm.matches()) {
             cleaned = fm.group(1).trim();
         }
-
-        // Try extracting first {...} or [...] if extra text surrounds JSON
-        String jsonCandidate = cleaned;
-        if (!jsonCandidate.startsWith("{") && !jsonCandidate.startsWith("[")) {
-            int objStart = cleaned.indexOf('{');
-            int objEnd = cleaned.lastIndexOf('}');
-            if (objStart >= 0 && objEnd > objStart) {
-                jsonCandidate = cleaned.substring(objStart, objEnd + 1);
-            } else {
-                int arrStart = cleaned.indexOf('[');
-                int arrEnd = cleaned.lastIndexOf(']');
-                if (arrStart >= 0 && arrEnd > arrStart) {
-                    jsonCandidate = cleaned.substring(arrStart, arrEnd + 1);
-                }
-            }
+        if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
+            return cleaned;
         }
+        int objStart = cleaned.indexOf('{');
+        int objEnd = cleaned.lastIndexOf('}');
+        if (objStart >= 0 && objEnd > objStart) {
+            return cleaned.substring(objStart, objEnd + 1);
+        }
+        int arrStart = cleaned.indexOf('[');
+        int arrEnd = cleaned.lastIndexOf(']');
+        if (arrStart >= 0 && arrEnd > arrStart) {
+            return cleaned.substring(arrStart, arrEnd + 1);
+        }
+        return cleaned;
+    }
 
+    public static List<String> parseTranslations(String content, List<String> fallback) {
+        if (content == null) return null;
+        String jsonCandidate = extractJsonPayload(content);
         try {
             JSONArray arr = null;
             if (jsonCandidate.startsWith("{")) {
@@ -391,12 +435,11 @@ public final class AiSubtitleHook {
     }
 
     /**
-     * Selects the best foreign subtitle track to auto-translate in VUW.
+     * Selects the best foreign subtitle track to auto-translate in Lym.
      * Keeps English priority, and also supports Japanese/Korean/other foreign languages when AI is selected.
      */
     public static SubtitleItem selectForeignSubtitle(List<SubtitleItem> items) {
         if (items == null || items.isEmpty()) return null;
-        // 1. Prefer English first (original BiliRoamingX behavior)
         for (SubtitleItem it : items) {
             if (it == null) continue;
             String lan = it.getLan();
@@ -404,7 +447,6 @@ public final class AiSubtitleHook {
                 return it;
             }
         }
-        // 2. When using AI API, allow any non-Chinese subtitle (ja, ko, fr, de, etc.)
         String server = getCurrentTranslateServer();
         if ("ai".equals(server)) {
             for (SubtitleItem it : items) {
@@ -432,25 +474,10 @@ public final class AiSubtitleHook {
 
     public static String getCurrentAiProviderSummary() {
         try {
-            String raw = null;
-            if (ExtPrefs.prefs() != null) {
-                raw = ExtPrefs.prefs().getString("ai_config", null);
-            }
-            if ((raw == null || raw.isEmpty()) && pyS.KHF != null) {
-                Object obj = pyS.KHF.iHvb();
-                if (obj instanceof String) raw = (String) obj;
-            }
-            if (raw != null && !raw.isEmpty()) {
-                Zbrb parsed = wro.iHvb(raw);
-                if (parsed != null && parsed.iHvb != null && parsed.iHvb.KHF != null) {
-                    fTeb cfg = parsed.iHvb;
-                    for (Uyu p : cfg.KHF) {
-                        if (p != null && cfg.JQF != null && cfg.JQF.equals(p.iHvb)) {
-                            boolean hasKey = p.BTn != null && !p.BTn.trim().isEmpty();
-                            return "当前：" + p.KHF + " / " + p.zIf + (hasKey ? "（已配置密钥）" : "（未填密钥，点此配置）");
-                        }
-                    }
-                }
+            AiConfig cfg = resolveAiConfig();
+            if (cfg != null && !cfg.providerName.isEmpty()) {
+                boolean hasKey = !cfg.apiKey.isEmpty();
+                return "当前：" + cfg.providerName + " / " + cfg.model + (hasKey ? "（已配置密钥）" : "（未填密钥，点此配置）");
             }
         } catch (Throwable ignored) {}
         return "配置 DeepSeek / OpenAI / Gemini 或自定义 AI API 密钥与提示词";
@@ -462,8 +489,8 @@ public final class AiSubtitleHook {
                 String s = ExtPrefs.prefs().getString("ai_subtitle_translation_prompt", "");
                 if (s != null && !s.trim().isEmpty()) return s;
             }
-            if (pyS.moL != null) {
-                Object o = pyS.moL.iHvb();
+            if (jnjb.FWH != null) {
+                Object o = jnjb.FWH.BN();
                 if (o instanceof String && !((String) o).trim().isEmpty()) {
                     return (String) o;
                 }
@@ -472,7 +499,7 @@ public final class AiSubtitleHook {
         return DEFAULT_USER_PROMPT;
     }
 
-    private static String normalizeEndpoint(String raw) {
+    public static String normalizeEndpoint(String raw) {
         if (raw == null) return "";
         String u = raw.trim();
         if (u.isEmpty()) return "";
@@ -484,15 +511,15 @@ public final class AiSubtitleHook {
         return u + "/v1/chat/completions";
     }
 
-    private static String resolveFormatMode(kxob mode) {
+    public static String resolveFormatMode(Dzs mode) {
         if (mode == null) return "json_object";
         int ord = mode.ordinal();
-        // JQF=AUTO, KHF=JSON_SCHEMA, bitb=JSON_OBJECT, BTn=OFF
+        // jAJ=AUTO(0), eZX=JSON_SCHEMA(1), vuD=JSON_OBJECT(2), kycb=OFF(3)
         if (ord == 3) return "none";
         return "json_object";
     }
 
-    private static String readAllUtf8(InputStream is) throws IOException {
+    public static String readAllUtf8(InputStream is) throws IOException {
         if (is == null) return "";
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
@@ -507,9 +534,9 @@ public final class AiSubtitleHook {
         }
     }
 
-    private static final class HttpStatusException extends IOException {
-        final int code;
-        HttpStatusException(int code, String body) {
+    public static final class HttpStatusException extends IOException {
+        public final int code;
+        public HttpStatusException(int code, String body) {
             super("HTTP " + code + ": " + (body != null && body.length() > 200 ? body.substring(0, 200) : body));
             this.code = code;
         }

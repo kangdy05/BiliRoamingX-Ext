@@ -1,0 +1,11 @@
+--- a/classes35/app/revanced/bilibili/settings/fragments/BiliRoamingSettingsFragment.smali
++++ b/classes35/app/revanced/bilibili/settings/fragments/BiliRoamingSettingsFragment.smali
+@@ -92,6 +92,8 @@
+     .line 1
+     invoke-super {p0, p1, p2}, Lkofua/MFY;->onCreatePreferences(Landroid/os/Bundle;Ljava/lang/String;)V
+ 
++    invoke-static {p0}, Lapp/revanced/bilibili/ext/SettingsUiInjector;->onBiliRoamingSettings(Lkofua/MFY;)V
++
+     .line 2
+     .line 3
+     .line 4

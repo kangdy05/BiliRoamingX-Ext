@@ -1,0 +1,32 @@
+--- a/classes35/kofua/KYA.smali
++++ b/classes35/kofua/KYA.smali
+@@ -3727,27 +3727,8 @@
+     .line 178
+     :goto_b1
+     :try_start_b1
+-    sget-object v8, Lkofua/KXmb;->BN:Lkofua/Hcq;
+-
+-    .line 179
+-    .line 180
+-    invoke-virtual {v8}, Lkofua/Hcq;->getValue()Ljava/lang/Object;
+-
+-    .line 181
+-    .line 182
+-    .line 183
+-    move-result-object v8
+-
+-    .line 184
+-    check-cast v8, Lkofua/XXT;
+-
+-    .line 185
+-    .line 186
+-    invoke-virtual {v8, v3, v11}, Lkofua/XXT;->BN(Ljava/util/ArrayList;Lkofua/dDM;)Ljava/util/List;
+-
+-    .line 187
+-    .line 188
+-    .line 189
++    invoke-static {v3}, Lapp/revanced/bilibili/ext/AiSubtitleHook;->translateSubtitles(Ljava/util/List;)Ljava/util/List;
++
+     move-result-object v3
+     :try_end_bd
+     .catchall {:try_start_b1 .. :try_end_bd} :catchall_be

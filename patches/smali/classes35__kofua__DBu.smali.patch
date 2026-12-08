@@ -1,0 +1,11 @@
+--- a/classes35/kofua/DBu.smali
++++ b/classes35/kofua/DBu.smali
+@@ -2469,6 +2469,8 @@
+     .line 416
+     invoke-static {v2, v3, p0}, Lapp/revanced/bilibili/utils/Utils;->BN(JLjava/lang/Runnable;)V
+ 
++    invoke-static {}, Lapp/revanced/bilibili/ext/AutoChargeManager;->scheduleOnAppStart()V
++
+     .line 417
+     goto :goto_1b0
+ 

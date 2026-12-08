@@ -9,7 +9,7 @@ import com.bapis.bilibili.playershared.Stream;
 import com.bapis.bilibili.playershared.VodInfo;
 import java.util.ArrayList;
 import java.util.List;
-import kofua.UdY;
+import kofua.VLC;
 
 /**
  * Hooks PlayViewUniteReply and legacy PlayViewReply to rewrite video stream URLs
@@ -35,7 +35,7 @@ public final class MultiThreadStreamHook {
             if (streams != null) {
                 for (Stream s : streams) {
                     if (s == null) continue;
-                    List<DashVideo> dashVideos = UdY.moL(s);
+                    List<DashVideo> dashVideos = VLC.eZX(s);
                     if (dashVideos != null) {
                         for (DashVideo dv : dashVideos) {
                             if (dv == null) continue;
@@ -46,7 +46,6 @@ public final class MultiThreadStreamHook {
                                 if (!proxyUrl.equals(base)) {
                                     dv.setBaseUrl(proxyUrl);
                                     dv.clearBackupUrl();
-                                    // Keep original direct URLs as ultimate fallback
                                     List<String> fallback = new ArrayList<String>();
                                     fallback.add(base);
                                     for (String b : backups) {
@@ -85,7 +84,6 @@ public final class MultiThreadStreamHook {
                 }
             }
 
-            // Also proxy high-bitrate Hi-Res/Dolby audio if present
             List<DashItem> audios = vod.getDashAudioList();
             if (audios != null) {
                 for (DashItem audio : audios) {

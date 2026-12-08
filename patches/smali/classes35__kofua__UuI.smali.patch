@@ -1,0 +1,13 @@
+--- a/classes35/kofua/UuI.smali
++++ b/classes35/kofua/UuI.smali
+@@ -3711,6 +3711,10 @@
+ 
+     if-nez v0, :cond_b0f
+ 
++    move-object/from16 v2, v17
++
++    invoke-static {v2, v0}, Lapp/revanced/bilibili/ext/MultiThreadStreamHook;->onPlayViewUnite(Lcom/bapis/bilibili/app/playerunite/v1/PlayViewUniteReply;I)V
++
+     .line 312
+     invoke-virtual/range {v17 .. v17}, Lcom/bapis/bilibili/app/playerunite/v1/PlayViewUniteReply;->getPlayArc()Lcom/bapis/bilibili/playershared/PlayArc;
+ 

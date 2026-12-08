@@ -13,16 +13,16 @@ import androidx.preference.SwitchPreferenceCompat;
 import app.revanced.bilibili.utils.Utils;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import kofua.FGqb;
-import kofua.PLkb;
-import kofua.oKf;
-import kofua.saX;
+import kofua.MFY;
+import kofua.QjK;
+import kofua.VAx;
+import kofua.xEab;
 import tv.danmaku.bili.widget.RadioButtonPreference;
 import tv.danmaku.bili.widget.RadioGroupPreference;
 import tv.danmaku.bili.widget.preference.BLRadioGroupEntrancePreference;
 
 /**
- * Programmatically injects settings UI for all 4 features into BiliRoamingX's
+ * Programmatically injects settings UI for all 5 extension features into BiliRoamingX 1.28.7's
  * existing PreferenceFragments without touching resources.arsc.
  */
 public final class SettingsUiInjector {
@@ -31,32 +31,51 @@ public final class SettingsUiInjector {
     private SettingsUiInjector() {}
 
     /** Hook for BiliRoamingSettingsFragment.onCreatePreferences */
-    public static void onBiliRoamingSettings(final PLkb fragment) {
+    public static void onBiliRoamingSettings(final MFY fragment) {
         try {
             PreferenceScreen screen = fragment.getPreferenceScreen();
-            Context ctx = fragment.getContext();
+            final Context ctx = fragment.getContext();
             if (screen == null || ctx == null) return;
 
-            PreferenceCategory cat = createCategory(ctx, "ext_category_main", "扩展增强功能（多线程 / AI 翻译 / 自动充电）");
+            PreferenceCategory cat = createCategory(ctx, "ext_category_main", "扩展增强功能（多线程 / AI 翻译与空降 / 自动充电）");
             cat.setOrder(15);
             screen.addPreference(cat);
 
-            // Direct entry to built-in AISettingsFragment (hidden in stock 1.28.2)
+            // Direct entry to built-in AISettingsFragment
             Preference aiPref = new Preference(ctx);
             aiPref.setKey("ext_ai_settings_entry");
-            aiPref.setTitle("AI API 配置（字幕翻译等）");
+            aiPref.setTitle("AI API 配置（字幕翻译 / AI 空降共用）");
             aiPref.setSummary(AiSubtitleHook.getCurrentAiProviderSummary());
             aiPref.setFragment(AI_SETTINGS_FRAGMENT);
             cat.addPreference(aiPref);
+
+            // Quick status entry for AI SponsorBlock fallback (Feature 5)
+            final Preference aiSbQuick = new Preference(ctx);
+            aiSbQuick.setKey("ext_ai_sb_quick");
+            aiSbQuick.setTitle("AI 字幕本地空降（防停服兜底）");
+            aiSbQuick.setSummary(formatAiSbSummary());
+            QjK.kwj(aiSbQuick, new VAx() {
+                @Override
+                public Object vuD(Object obj) {
+                    showAiSbModeDialog(ctx, new Runnable() {
+                        @Override
+                        public void run() {
+                            aiSbQuick.setSummary(formatAiSbSummary());
+                        }
+                    });
+                    return Boolean.TRUE;
+                }
+            });
+            cat.addPreference(aiSbQuick);
 
             // Quick status entry for Multi-threaded streaming
             final Preference mtQuick = new Preference(ctx);
             mtQuick.setKey("ext_mt_quick");
             mtQuick.setTitle("视频流多线程加速");
             mtQuick.setSummary(formatMtSummary());
-            FGqb.kDp(mtQuick, new oKf() {
+            QjK.kwj(mtQuick, new VAx() {
                 @Override
-                public Object bitb(Object obj) {
+                public Object vuD(Object obj) {
                     showMtThreadsDialog(ctx, new Runnable() {
                         @Override
                         public void run() {
@@ -73,9 +92,9 @@ public final class SettingsUiInjector {
             dlQuick.setKey("ext_dl_quick");
             dlQuick.setTitle("外部视频下载器（Seal 等）");
             dlQuick.setSummary(formatExtDlSummary());
-            FGqb.kDp(dlQuick, new oKf() {
+            QjK.kwj(dlQuick, new VAx() {
                 @Override
-                public Object bitb(Object obj) {
+                public Object vuD(Object obj) {
                     showExternalDownloaderPkgDialog(ctx, new Runnable() {
                         @Override
                         public void run() {
@@ -92,9 +111,9 @@ public final class SettingsUiInjector {
             chargeQuick.setKey("ext_charge_quick");
             chargeQuick.setTitle("大会员每月 5B 币自动充电");
             chargeQuick.setSummary(formatAutoChargeSummary());
-            FGqb.kDp(chargeQuick, new oKf() {
+            QjK.kwj(chargeQuick, new VAx() {
                 @Override
-                public Object bitb(Object obj) {
+                public Object vuD(Object obj) {
                     showAutoChargeUidDialog(ctx, new Runnable() {
                         @Override
                         public void run() {
@@ -110,14 +129,106 @@ public final class SettingsUiInjector {
         }
     }
 
-    /** Hook for CustomizePlayerFragment.onCreatePreferences */
-    public static void onCustomizePlayer(final PLkb fragment) {
+    /** Hook for SponsorBlockFragment.onCreatePreferences (Feature 5 UI) */
+    public static void onSponsorBlock(final MFY fragment) {
         try {
             PreferenceScreen screen = fragment.getPreferenceScreen();
             final Context ctx = fragment.getContext();
             if (screen == null || ctx == null) return;
 
-            // 1. Add "AI API" to subtitle_translate_server entrance summary mapping
+            PreferenceCategory cat = createCategory(ctx, "ext_category_ai_sb", "AI 字幕本地识别兜底（去中心化防停服）");
+            cat.setOrder(2);
+            screen.addPreference(cat);
+
+            final Preference modePref = new Preference(ctx);
+            modePref.setKey("ext_ai_sb_mode_picker");
+            modePref.setTitle("AI 恰饭识别工作模式");
+            modePref.setSummary(formatAiSbModeLabel(ExtPrefs.getAiSbMode()));
+            QjK.kwj(modePref, new VAx() {
+                @Override
+                public Object vuD(Object obj) {
+                    showAiSbModeDialog(ctx, new Runnable() {
+                        @Override
+                        public void run() {
+                            modePref.setSummary(formatAiSbModeLabel(ExtPrefs.getAiSbMode()));
+                        }
+                    });
+                    return Boolean.TRUE;
+                }
+            });
+            cat.addPreference(modePref);
+
+            final Preference catPref = new Preference(ctx);
+            catPref.setKey("ext_ai_sb_cat_picker");
+            catPref.setTitle("AI 识别片段类型范围");
+            catPref.setSummary(formatAiSbCategoriesLabel(ExtPrefs.getAiSbCategories()));
+            QjK.kwj(catPref, new VAx() {
+                @Override
+                public Object vuD(Object obj) {
+                    showAiSbCategoriesDialog(ctx, new Runnable() {
+                        @Override
+                        public void run() {
+                            catPref.setSummary(formatAiSbCategoriesLabel(ExtPrefs.getAiSbCategories()));
+                        }
+                    });
+                    return Boolean.TRUE;
+                }
+            });
+            cat.addPreference(catPref);
+
+            SwitchPreferenceCompat toastPref = new SwitchPreferenceCompat(ctx);
+            toastPref.setKey(ExtPrefs.KEY_AI_SB_TOAST);
+            toastPref.setTitle("AI 识别命中时弹出提示");
+            toastPref.setSummary("本地 AI 识别到恰饭/推广片段并注入空降条时短暂提示");
+            toastPref.setDefaultValue(Boolean.TRUE);
+            cat.addPreference(toastPref);
+
+            Preference aiCfgPref = new Preference(ctx);
+            aiCfgPref.setKey("ext_sb_ai_api_cfg");
+            aiCfgPref.setTitle("AI API 密钥与模型配置");
+            aiCfgPref.setSummary(AiSubtitleHook.getCurrentAiProviderSummary());
+            aiCfgPref.setFragment(AI_SETTINGS_FRAGMENT);
+            cat.addPreference(aiCfgPref);
+
+            Preference testPref = new Preference(ctx);
+            testPref.setKey("ext_ai_sb_test_bv");
+            testPref.setTitle("输入 BV 号测试 AI 恰饭识别");
+            testPref.setSummary("读取指定视频字幕并调用 AI 实时验证识别效果与时间戳");
+            QjK.kwj(testPref, new VAx() {
+                @Override
+                public Object vuD(Object obj) {
+                    showAiSbTestDialog(ctx);
+                    return Boolean.TRUE;
+                }
+            });
+            cat.addPreference(testPref);
+
+            final Preference clearPref = new Preference(ctx);
+            clearPref.setKey("ext_ai_sb_clear_cache");
+            clearPref.setTitle("清空 AI 识别结果缓存");
+            clearPref.setSummary("当前已缓存 " + AiSponsorBlockHook.getCacheSize() + " 个视频的本地识别结果");
+            QjK.kwj(clearPref, new VAx() {
+                @Override
+                public Object vuD(Object obj) {
+                    AiSponsorBlockHook.clearCache();
+                    clearPref.setSummary("当前已缓存 0 个视频的本地识别结果");
+                    ExtPrefs.toastShort("已清空 AI 识别缓存");
+                    return Boolean.TRUE;
+                }
+            });
+            cat.addPreference(clearPref);
+        } catch (Throwable t) {
+            ExtPrefs.logE("onSponsorBlock inject error", t);
+        }
+    }
+
+    /** Hook for CustomizePlayerFragment.onCreatePreferences */
+    public static void onCustomizePlayer(final MFY fragment) {
+        try {
+            PreferenceScreen screen = fragment.getPreferenceScreen();
+            final Context ctx = fragment.getContext();
+            if (screen == null || ctx == null) return;
+
             Preference subServerPref = fragment.findPreference("subtitle_translate_server");
             if (subServerPref instanceof BLRadioGroupEntrancePreference) {
                 Map<CharSequence, CharSequence> map = new LinkedHashMap<CharSequence, CharSequence>();
@@ -129,7 +240,6 @@ public final class SettingsUiInjector {
                 entrance.refresh();
             }
 
-            // 2. Add AI API config entry under category_subtitle
             Preference subCatObj = fragment.findPreference("category_subtitle");
             if (subCatObj instanceof PreferenceCategory) {
                 Preference aiConfigPref = new Preference(ctx);
@@ -140,7 +250,6 @@ public final class SettingsUiInjector {
                 ((PreferenceCategory) subCatObj).addPreference(aiConfigPref);
             }
 
-            // 3. Add Multi-threaded Video Streaming category
             PreferenceCategory mtCat = createCategory(ctx, "ext_category_mt_stream", "视频流多线程加速");
             mtCat.setOrder(1);
             screen.addPreference(mtCat);
@@ -156,9 +265,9 @@ public final class SettingsUiInjector {
             mtThreads.setKey("ext_mt_threads_picker");
             mtThreads.setTitle("并发线程数");
             mtThreads.setSummary("当前：" + ExtPrefs.getMtStreamThreads() + " 线程（推荐 6-8 线程）");
-            FGqb.kDp(mtThreads, new oKf() {
+            QjK.kwj(mtThreads, new VAx() {
                 @Override
-                public Object bitb(Object obj) {
+                public Object vuD(Object obj) {
                     showMtThreadsDialog(ctx, new Runnable() {
                         @Override
                         public void run() {
@@ -174,9 +283,9 @@ public final class SettingsUiInjector {
             mtChunk.setKey("ext_mt_chunk_picker");
             mtChunk.setTitle("单分片大小");
             mtChunk.setSummary("当前：" + ExtPrefs.getMtStreamChunkKb() + " KB（默认 512 KB）");
-            FGqb.kDp(mtChunk, new oKf() {
+            QjK.kwj(mtChunk, new VAx() {
                 @Override
-                public Object bitb(Object obj) {
+                public Object vuD(Object obj) {
                     showMtChunkDialog(ctx, new Runnable() {
                         @Override
                         public void run() {
@@ -193,7 +302,7 @@ public final class SettingsUiInjector {
     }
 
     /** Hook for SubtitleTranslateServerFragment.onCreatePreferences */
-    public static void onSubtitleTranslateServer(final PLkb fragment) {
+    public static void onSubtitleTranslateServer(final MFY fragment) {
         try {
             PreferenceScreen screen = fragment.getPreferenceScreen();
             Context ctx = fragment.getContext();
@@ -207,7 +316,7 @@ public final class SettingsUiInjector {
                     aiRadio.setTitle("AI API");
                     aiRadio.setSummary("调用 DeepSeek / OpenAI / Gemini 或自定义 OpenAI 兼容接口分批翻译字幕");
                     aiRadio.setPersistent(false);
-                    aiRadio.c = "ai";
+                    aiRadio.b = "ai";
                     rg.addPreference(aiRadio);
                 }
                 if ("ai".equals(AiSubtitleHook.getCurrentTranslateServer())) {
@@ -230,7 +339,7 @@ public final class SettingsUiInjector {
     }
 
     /** Hook for CustomizeVideoDetailFragment.onCreatePreferences */
-    public static void onCustomizeVideoDetail(final PLkb fragment) {
+    public static void onCustomizeVideoDetail(final MFY fragment) {
         try {
             PreferenceScreen screen = fragment.getPreferenceScreen();
             final Context ctx = fragment.getContext();
@@ -251,9 +360,9 @@ public final class SettingsUiInjector {
             pkgPref.setKey("ext_external_downloader_pkg_picker");
             pkgPref.setTitle("下载器包名");
             pkgPref.setSummary("当前：" + ExtPrefs.getExternalDownloaderPackage() + "（推荐 Seal）");
-            FGqb.kDp(pkgPref, new oKf() {
+            QjK.kwj(pkgPref, new VAx() {
                 @Override
-                public Object bitb(Object obj) {
+                public Object vuD(Object obj) {
                     showExternalDownloaderPkgDialog(ctx, new Runnable() {
                         @Override
                         public void run() {
@@ -277,7 +386,7 @@ public final class SettingsUiInjector {
     }
 
     /** Hook for MiscFragment.onCreatePreferences */
-    public static void onMisc(final PLkb fragment) {
+    public static void onMisc(final MFY fragment) {
         try {
             PreferenceScreen screen = fragment.getPreferenceScreen();
             final Context ctx = fragment.getContext();
@@ -298,9 +407,9 @@ public final class SettingsUiInjector {
             uidPref.setKey("ext_auto_charge_uid_picker");
             uidPref.setTitle("指定充电用户 UID");
             uidPref.setSummary(formatAutoChargeUidText());
-            FGqb.kDp(uidPref, new oKf() {
+            QjK.kwj(uidPref, new VAx() {
                 @Override
-                public Object bitb(Object obj) {
+                public Object vuD(Object obj) {
                     showAutoChargeUidDialog(ctx, new Runnable() {
                         @Override
                         public void run() {
@@ -316,9 +425,9 @@ public final class SettingsUiInjector {
             testPref.setKey("ext_auto_charge_run_now");
             testPref.setTitle("立即检测 B 币券并执行充电");
             testPref.setSummary("上次记录：" + ExtPrefs.getAutoChargeLastLog());
-            FGqb.kDp(testPref, new oKf() {
+            QjK.kwj(testPref, new VAx() {
                 @Override
-                public Object bitb(Object obj) {
+                public Object vuD(Object obj) {
                     testPref.setSummary("正在查询大会员权益与 B 币券余额...");
                     AutoChargeManager.triggerCheckAsync(true, new AutoChargeManager.StatusCallback() {
                         @Override
@@ -339,11 +448,127 @@ public final class SettingsUiInjector {
         PreferenceCategory cat = new PreferenceCategory(ctx);
         cat.setKey(key);
         cat.setTitle(title);
-        int layoutId = Utils.BTn("bili_app_layout_preference_category_title", "layout");
+        int layoutId = Utils.kycb("bili_app_layout_preference_category_title", "layout");
         if (layoutId != 0) {
             cat.setLayoutResource(layoutId);
         }
         return cat;
+    }
+
+    private static void showAiSbModeDialog(Context ctx, final Runnable onSaved) {
+        final String[] labels = new String[]{
+                "关闭 AI 本地识别",
+                "服务器无结果或故障时自动兜底（推荐）",
+                "始终使用 AI 本地识别（跳过远程服务器）"
+        };
+        final String[] values = new String[]{
+                ExtPrefs.MODE_AI_SB_OFF,
+                ExtPrefs.MODE_AI_SB_FALLBACK,
+                ExtPrefs.MODE_AI_SB_ALWAYS
+        };
+        String current = ExtPrefs.getAiSbMode();
+        int checked = 1;
+        for (int i = 0; i < values.length; i++) {
+            if (values[i].equals(current)) {
+                checked = i;
+                break;
+            }
+        }
+        AlertDialog dialog = new AlertDialog.Builder(ctx)
+                .setTitle("AI 字幕本地空降模式")
+                .setSingleChoiceItems(labels, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        ExtPrefs.putString(ExtPrefs.KEY_AI_SB_MODE, values[which]);
+                        d.dismiss();
+                        if (onSaved != null) onSaved.run();
+                        ExtPrefs.toastShort("已切换为：" + labels[which]);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .create();
+        QjK.vuD(dialog, -1);
+        dialog.show();
+    }
+
+    private static void showAiSbCategoriesDialog(Context ctx, final Runnable onSaved) {
+        final String[] labels = new String[]{
+                "仅商业赞助/恰饭（最保守，零误伤）",
+                "恰饭 + 无偿推广 + 三连提醒（推荐）",
+                "全部：恰饭 + 推广 + 三连 + 片头 + 片尾"
+        };
+        final String[] values = new String[]{
+                "sponsor",
+                "sponsor,selfpromo,interaction",
+                "sponsor,selfpromo,interaction,intro,outro"
+        };
+        String current = ExtPrefs.getAiSbCategories();
+        int checked = 1;
+        for (int i = 0; i < values.length; i++) {
+            if (values[i].equals(current)) {
+                checked = i;
+                break;
+            }
+        }
+        AlertDialog dialog = new AlertDialog.Builder(ctx)
+                .setTitle("AI 识别片段类型")
+                .setSingleChoiceItems(labels, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        ExtPrefs.putString(ExtPrefs.KEY_AI_SB_CATEGORIES, values[which]);
+                        AiSponsorBlockHook.clearCache();
+                        d.dismiss();
+                        if (onSaved != null) onSaved.run();
+                        ExtPrefs.toastShort("已更新 AI 识别类型并刷新缓存");
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .create();
+        QjK.vuD(dialog, -1);
+        dialog.show();
+    }
+
+    private static void showAiSbTestDialog(final Context ctx) {
+        final EditText input = new EditText(ctx);
+        input.setSingleLine(true);
+        input.setHint("输入 BV 号（如 BV1xx411c7mD）或 B 站视频链接");
+        FrameLayout box = wrapEditText(ctx, input);
+
+        AlertDialog dialog = new AlertDialog.Builder(ctx)
+                .setTitle("测试 AI 字幕恰饭识别")
+                .setMessage("将拉取该视频的 CC/AI 字幕并调用当前 AI API 识别推广片段。")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("开始识别", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        String raw = input.getText().toString().trim();
+                        if (raw.isEmpty()) {
+                            ExtPrefs.toastShort("请输入 BV 号或链接");
+                            return;
+                        }
+                        ExtPrefs.toastShort("正在拉取字幕并调用 AI 识别，请稍候...");
+                        AiSponsorBlockHook.testDetectByBvidAsync(raw, new AiSponsorBlockHook.TestCallback() {
+                            @Override
+                            public void onComplete(String title, String report) {
+                                try {
+                                    AlertDialog resDlg = new AlertDialog.Builder(ctx)
+                                            .setTitle(title)
+                                            .setMessage(report)
+                                            .setPositiveButton("知道了", null)
+                                            .create();
+                                    QjK.vuD(resDlg, -1);
+                                    resDlg.show();
+                                } catch (Throwable t) {
+                                    ExtPrefs.toastLong(report);
+                                }
+                            }
+                        });
+                    }
+                })
+                .create();
+        QjK.vuD(dialog, -1);
+        dialog.show();
     }
 
     private static void showMtThreadsDialog(Context ctx, final Runnable onSaved) {
@@ -371,7 +596,7 @@ public final class SettingsUiInjector {
                 })
                 .setNegativeButton("取消", null)
                 .create();
-        FGqb.bitb(dialog, -1);
+        QjK.vuD(dialog, -1);
         dialog.show();
     }
 
@@ -399,7 +624,7 @@ public final class SettingsUiInjector {
                 })
                 .setNegativeButton("取消", null)
                 .create();
-        FGqb.bitb(dialog, -1);
+        QjK.vuD(dialog, -1);
         dialog.show();
     }
 
@@ -435,7 +660,7 @@ public final class SettingsUiInjector {
                     }
                 })
                 .create();
-        FGqb.bitb(dialog, -1);
+        QjK.vuD(dialog, -1);
         dialog.show();
     }
 
@@ -491,7 +716,7 @@ public final class SettingsUiInjector {
                     }
                 });
 
-        final long myUid = saX.bBjb();
+        final long myUid = xEab.uckb();
         if (myUid > 0L) {
             b.setNeutralButton("充给自己(" + myUid + ")", new DialogInterface.OnClickListener() {
                 @Override
@@ -505,17 +730,33 @@ public final class SettingsUiInjector {
             });
         }
         AlertDialog dialog = b.create();
-        FGqb.bitb(dialog, -1);
+        QjK.vuD(dialog, -1);
         dialog.show();
     }
 
     private static FrameLayout wrapEditText(Context ctx, EditText editText) {
         FrameLayout box = new FrameLayout(ctx);
-        int padH = FGqb.moL(20);
-        int padV = FGqb.moL(8);
+        int padH = QjK.FWH(20);
+        int padV = QjK.FWH(8);
         box.setPadding(padH, padV, padH, 0);
         box.addView(editText, new FrameLayout.LayoutParams(-1, -2));
         return box;
+    }
+
+    private static String formatAiSbModeLabel(String mode) {
+        if (ExtPrefs.MODE_AI_SB_OFF.equals(mode)) return "当前：已关闭";
+        if (ExtPrefs.MODE_AI_SB_ALWAYS.equals(mode)) return "当前：始终使用 AI 本地识别（跳过远程服务器）";
+        return "当前：服务器无结果或故障时自动启用 AI 兜底";
+    }
+
+    private static String formatAiSbCategoriesLabel(String cats) {
+        if ("sponsor".equals(cats)) return "仅商业赞助/恰饭 (sponsor)";
+        if ("sponsor,selfpromo,interaction,intro,outro".equals(cats)) return "恰饭 + 推广 + 三连 + 片头 + 片尾";
+        return "恰饭 + 无偿推广 + 三连提醒（推荐）";
+    }
+
+    private static String formatAiSbSummary() {
+        return formatAiSbModeLabel(ExtPrefs.getAiSbMode()) + "（更多配置与 BV 测试在「空降助手」）";
     }
 
     private static String formatMtSummary() {

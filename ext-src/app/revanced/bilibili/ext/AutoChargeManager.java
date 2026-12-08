@@ -14,7 +14,7 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
-import kofua.saX;
+import kofua.xEab;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -41,13 +41,13 @@ public final class AutoChargeManager {
     private AutoChargeManager() {}
 
     /**
-     * Called from VIO.onCreate() on main process startup.
+     * Called from DBu.onCreate() on main process startup.
      * Schedules a delayed background check (6s after launch, after CouponAutoReceiver).
      */
     public static void scheduleOnAppStart() {
         try {
-            if (!Utils.AhW()) return;
-            Utils.iHvb(6000L, new Runnable() {
+            if (!Utils.AFdb()) return;
+            Utils.BN(6000L, new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -71,7 +71,7 @@ public final class AutoChargeManager {
             }
             return;
         }
-        Utils.JQF(new Runnable() {
+        Utils.jAJ(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -90,7 +90,7 @@ public final class AutoChargeManager {
     }
 
     public static void fetchUserNameAsync(final long uid, final StatusCallback callback) {
-        Utils.JQF(new Runnable() {
+        Utils.jAJ(new Runnable() {
             @Override
             public void run() {
                 String name = "";
@@ -109,7 +109,7 @@ public final class AutoChargeManager {
                 } catch (Throwable ignored) {}
                 final String finalName = name;
                 if (callback != null) {
-                    Utils.XrF(new Runnable() {
+                    Utils.strb(new Runnable() {
                         @Override
                         public void run() {
                             callback.onResult(finalName);
@@ -129,9 +129,9 @@ public final class AutoChargeManager {
             return "未设置目标充电用户 UID";
         }
 
-        long myUid = saX.bBjb();
-        String sessdata = saX.zIf();
-        String csrf = saX.BTn();
+        long myUid = xEab.uckb();
+        String sessdata = xEab.NNp();
+        String csrf = xEab.kycb();
         if (myUid <= 0L || sessdata == null || sessdata.isEmpty() || csrf == null || csrf.isEmpty()) {
             return "未登录或无法读取 Cookie (SESSDATA/bili_jct)";
         }
@@ -225,8 +225,6 @@ public final class AutoChargeManager {
             return msg;
         }
 
-        // Double check cycle idempotency (even on manual trigger, if already charged AND coupon < 5 it stopped above;
-        // if coupon >= 5 user explicitly tapped manual check or new cycle arrived -> safe to proceed!)
         if (!manual && prefs != null && prefs.getBoolean(donePrefKey, false)) {
             return "本周期已自动充电，跳过重复执行";
         }
@@ -294,7 +292,7 @@ public final class AutoChargeManager {
             ExtPrefs.toastLong(msg);
         }
         if (cb != null) {
-            Utils.XrF(new Runnable() {
+            Utils.strb(new Runnable() {
                 @Override
                 public void run() {
                     cb.onResult(msg);

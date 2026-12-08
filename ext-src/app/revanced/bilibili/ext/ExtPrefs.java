@@ -6,8 +6,8 @@ import android.view.Gravity;
 import android.widget.Toast;
 import app.revanced.bilibili.utils.Toasts;
 import app.revanced.bilibili.utils.Utils;
-import kofua.aud;
-import kofua.joS;
+import kofua.KqH;
+import kofua.nNob;
 
 public final class ExtPrefs {
     public static final String TAG = "BiliRoamingX-Ext";
@@ -29,10 +29,19 @@ public final class ExtPrefs {
     public static final String KEY_AUTO_CHARGE_UNAME = "ext_auto_charge_5b_uname";
     public static final String KEY_AUTO_CHARGE_LAST_LOG = "ext_auto_charge_5b_last_log";
 
+    // Feature 5: AI SponsorBlock local subtitle fallback
+    public static final String KEY_AI_SB_MODE = "ext_ai_sb_mode"; // "off" | "fallback" | "always"
+    public static final String KEY_AI_SB_CATEGORIES = "ext_ai_sb_categories";
+    public static final String KEY_AI_SB_TOAST = "ext_ai_sb_toast";
+    public static final String MODE_AI_SB_OFF = "off";
+    public static final String MODE_AI_SB_FALLBACK = "fallback";
+    public static final String MODE_AI_SB_ALWAYS = "always";
+    public static final String DEFAULT_AI_SB_CATEGORIES = "sponsor,selfpromo,interaction";
+
     private ExtPrefs() {}
 
     public static SharedPreferences prefs() {
-        return aud.evr;
+        return nNob.Xxo;
     }
 
     public static boolean isMtStreamEnabled() {
@@ -120,6 +129,29 @@ public final class ExtPrefs {
         return (s == null || s.isEmpty()) ? "暂无记录" : s;
     }
 
+    public static String getAiSbMode() {
+        SharedPreferences p = prefs();
+        if (p == null) return MODE_AI_SB_FALLBACK;
+        String mode = p.getString(KEY_AI_SB_MODE, MODE_AI_SB_FALLBACK);
+        if (MODE_AI_SB_OFF.equals(mode) || MODE_AI_SB_ALWAYS.equals(mode) || MODE_AI_SB_FALLBACK.equals(mode)) {
+            return mode;
+        }
+        return MODE_AI_SB_FALLBACK;
+    }
+
+    public static String getAiSbCategories() {
+        SharedPreferences p = prefs();
+        if (p == null) return DEFAULT_AI_SB_CATEGORIES;
+        String s = p.getString(KEY_AI_SB_CATEGORIES, DEFAULT_AI_SB_CATEGORIES);
+        if (s == null || s.trim().isEmpty()) return DEFAULT_AI_SB_CATEGORIES;
+        return s.trim();
+    }
+
+    public static boolean isAiSbToastEnabled() {
+        SharedPreferences p = prefs();
+        return p == null || p.getBoolean(KEY_AI_SB_TOAST, true);
+    }
+
     public static void putString(String key, String value) {
         SharedPreferences p = prefs();
         if (p != null) {
@@ -137,20 +169,20 @@ public final class ExtPrefs {
     public static void logI(String msg) {
         try {
             Log.i(TAG, msg);
-            joS.hLrb("[Ext] " + msg);
+            KqH.trK("[Ext] " + msg);
         } catch (Throwable ignored) {}
     }
 
     public static void logE(String msg, Throwable t) {
         try {
             Log.e(TAG, msg, t);
-            joS.YHab("[Ext] " + msg + (t != null ? ("\n" + Log.getStackTraceString(t)) : ""));
+            KqH.Nygb("[Ext] " + msg + (t != null ? ("\n" + Log.getStackTraceString(t)) : ""));
         } catch (Throwable ignored) {}
     }
 
     public static void toastLong(final String msg) {
         try {
-            Utils.XrF(new Runnable() {
+            Utils.strb(new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -167,7 +199,7 @@ public final class ExtPrefs {
 
     public static void toastShort(final String msg) {
         try {
-            Utils.XrF(new Runnable() {
+            Utils.strb(new Runnable() {
                 @Override
                 public void run() {
                     try {

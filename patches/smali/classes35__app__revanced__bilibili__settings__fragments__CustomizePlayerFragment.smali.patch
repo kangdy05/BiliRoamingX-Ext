@@ -1,0 +1,11 @@
+--- a/classes35/app/revanced/bilibili/settings/fragments/CustomizePlayerFragment.smali
++++ b/classes35/app/revanced/bilibili/settings/fragments/CustomizePlayerFragment.smali
+@@ -222,6 +222,8 @@
+     .line 96
+     invoke-virtual {p0, p1, p2, v0}, Lkofua/MFY;->jAJ(Ljava/lang/String;Lkofua/XSo;Lkofua/VAx;)V
+ 
++    invoke-static {p0}, Lapp/revanced/bilibili/ext/SettingsUiInjector;->onCustomizePlayer(Lkofua/MFY;)V
++
+     .line 97
+     .line 98
+     .line 99

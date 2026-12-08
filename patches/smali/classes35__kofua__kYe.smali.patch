@@ -1,0 +1,43 @@
+--- a/classes35/kofua/kYe.smali
++++ b/classes35/kofua/kYe.smali
+@@ -2196,6 +2196,19 @@
+ .method public static UfJ(JJIZ)Lkofua/IQl;
+     .registers 25
+ 
++    invoke-static {}, Lapp/revanced/bilibili/ext/AiSponsorBlockHook;->isAlwaysAiMode()Z
++
++    move-result v0
++
++    if-eqz v0, :cond_ext_sb_normal
++
++    invoke-static/range {p0 .. p5}, Lapp/revanced/bilibili/ext/AiSponsorBlockHook;->buildAlwaysAiResult(JJIZ)Lkofua/IQl;
++
++    move-result-object v0
++
++    return-object v0
++
++    :cond_ext_sb_normal
+     .line 1
+     sget-object v0, Lkofua/bRrb;->BN:Ljava/util/Map;
+ 
+@@ -3136,6 +3149,20 @@
+ 
+     .line 455
+     float-to-int v0, v0
++
++    move-wide/from16 v1, p0
++
++    move-wide/from16 v3, p2
++
++    move/from16 v5, p4
++
++    move/from16 v6, p5
++
++    move-object v7, v11
++
++    invoke-static/range {v1 .. v7}, Lapp/revanced/bilibili/ext/AiSponsorBlockHook;->maybeEnhanceSegments(JJIZLjava/util/Collection;)Ljava/util/Collection;
++
++    move-result-object v11
+ 
+     .line 456
+     if-nez v11, :cond_1cb

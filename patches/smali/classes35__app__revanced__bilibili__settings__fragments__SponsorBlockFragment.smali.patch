@@ -1,0 +1,11 @@
+--- a/classes35/app/revanced/bilibili/settings/fragments/SponsorBlockFragment.smali
++++ b/classes35/app/revanced/bilibili/settings/fragments/SponsorBlockFragment.smali
+@@ -1465,6 +1465,8 @@
+     .line 377
+     invoke-virtual {p0}, Lapp/revanced/bilibili/settings/fragments/SponsorBlockFragment;->GMY()Ljava/lang/Object;
+ 
++    invoke-static {p0}, Lapp/revanced/bilibili/ext/SettingsUiInjector;->onSponsorBlock(Lkofua/MFY;)V
++
+     .line 378
+     .line 379
+     .line 380

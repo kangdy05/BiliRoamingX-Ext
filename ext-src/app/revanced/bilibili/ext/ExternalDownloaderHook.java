@@ -13,9 +13,9 @@ import app.revanced.bilibili.utils.Utils;
 import com.bilibili.app.comm.supermenu.core.IMenuItem;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import kofua.FGqb;
-import kofua.NYib;
-import kofua.VIO;
+import kofua.DBu;
+import kofua.QjK;
+import kofua.dHH;
 
 /**
  * Restores BiliRoamingX's external downloader integration (e.g., Seal / YTDLnis)
@@ -24,10 +24,7 @@ import kofua.VIO;
 public final class ExternalDownloaderHook {
     private ExternalDownloaderHook() {}
 
-    /**
-     * Hook for com.bilibili.app.comm.supermenu.core.b$c.onClick(View)
-     * Returns true if intercepted (caller must return immediately).
-     */
+    /** Hook for com.bilibili.app.comm.supermenu.core.b$c.onClick(View) */
     public static boolean onSuperMenuClick(final View menuView, final Object viewHolder) {
         if (!ExtPrefs.isExternalDownloaderEnabled()) return false;
         if (menuView == null) return false;
@@ -38,7 +35,7 @@ public final class ExternalDownloaderHook {
             if (!"VIDEO_DOWNLOAD".equals(itemId) && !"menu_download".equals(itemId)) {
                 return false;
             }
-            final String videoUrl = NYib.JQF();
+            final String videoUrl = dHH.jAJ();
             if (videoUrl == null || videoUrl.isEmpty()) return false;
             final String pkg = ExtPrefs.getExternalDownloaderPackage();
             if (pkg.isEmpty()) return false;
@@ -60,14 +57,11 @@ public final class ExternalDownloaderHook {
         }
     }
 
-    /**
-     * Hook for Cj1.L.invoke() case 3 (MenuService "click download").
-     * Returns true if intercepted.
-     */
-    public static boolean onUniteDownloadClick(final Object lambdaL) {
+    /** Hook for am20.invoke() case 1 (MenuService "click download"). */
+    public static boolean onUniteDownloadClick(final Object lambdaObj) {
         if (!ExtPrefs.isExternalDownloaderEnabled()) return false;
         try {
-            final String videoUrl = NYib.JQF();
+            final String videoUrl = dHH.jAJ();
             if (videoUrl == null || videoUrl.isEmpty()) return false;
             final String pkg = ExtPrefs.getExternalDownloaderPackage();
             if (pkg.isEmpty()) return false;
@@ -77,7 +71,7 @@ public final class ExternalDownloaderHook {
             handleOrPrompt(ctx, videoUrl, pkg, new Runnable() {
                 @Override
                 public void run() {
-                    invokeMethodSafe(lambdaL, "invoke_download_origin", new Class<?>[0], new Object[0]);
+                    invokeMethodSafe(lambdaObj, "invoke_download_origin", new Class<?>[0], new Object[0]);
                 }
             });
             return true;
@@ -87,14 +81,11 @@ public final class ExternalDownloaderHook {
         }
     }
 
-    /**
-     * Hook for com.bilibili.ship.theseus.ogv.intro.download.service.OgvDownloadService.c(Context).
-     * Returns true if intercepted.
-     */
+    /** Hook for com.bilibili.ship.theseus.ogv.intro.download.service.OgvDownloadService.c(Context). */
     public static boolean onOgvDownloadClick(final Object ogvService, final Context context) {
         if (!ExtPrefs.isExternalDownloaderEnabled()) return false;
         try {
-            String videoUrl = NYib.JQF();
+            String videoUrl = dHH.jAJ();
             if (videoUrl == null || videoUrl.isEmpty()) {
                 videoUrl = tryExtractOgvEpUrl(ogvService);
             }
@@ -117,14 +108,11 @@ public final class ExternalDownloaderHook {
         }
     }
 
-    /**
-     * Hook for com.bilibili.video.story.setting.B.invoke() ("StoryMenuService click download").
-     * Returns true if intercepted.
-     */
+    /** Hook for com.bilibili.video.story.setting.c.invoke() ("StoryMenuService click download"). */
     public static boolean onStoryDownloadClick(final Object storyLambda) {
         if (!ExtPrefs.isExternalDownloaderEnabled()) return false;
         try {
-            final String videoUrl = NYib.JQF();
+            final String videoUrl = dHH.jAJ();
             if (videoUrl == null || videoUrl.isEmpty()) return false;
             final String pkg = ExtPrefs.getExternalDownloaderPackage();
             if (pkg.isEmpty()) return false;
@@ -149,11 +137,11 @@ public final class ExternalDownloaderHook {
             launchExternalDownloader(ctx, videoUrl, pkg);
             return;
         }
-        Utils.XrF(new Runnable() {
+        Utils.strb(new Runnable() {
             @Override
             public void run() {
                 try {
-                    int themeId = Utils.BTn("AppTheme.Dialog.Alert", "style");
+                    int themeId = Utils.kycb("AppTheme.Dialog.Alert", "style");
                     AlertDialog.Builder builder = themeId != 0
                             ? new AlertDialog.Builder(ctx, themeId)
                             : new AlertDialog.Builder(ctx);
@@ -173,7 +161,7 @@ public final class ExternalDownloaderHook {
                                 }
                             })
                             .create();
-                    FGqb.bitb(dialog, -1);
+                    QjK.vuD(dialog, -1);
                     dialog.show();
                 } catch (Throwable t) {
                     ExtPrefs.logE("Failed to show external downloader dialog", t);
@@ -223,7 +211,7 @@ public final class ExternalDownloaderHook {
             Activity a = (Activity) candidate;
             if (!a.isFinishing()) return a;
         }
-        Activity top = VIO.bitb();
+        Activity top = DBu.vuD();
         if (top != null && !top.isFinishing()) return top;
         return candidate != null ? candidate : Utils.getContext();
     }

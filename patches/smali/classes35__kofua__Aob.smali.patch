@@ -1,0 +1,13 @@
+--- a/classes35/kofua/Aob.smali
++++ b/classes35/kofua/Aob.smali
+@@ -489,6 +489,10 @@
+     :cond_ae
+     invoke-virtual {p2}, Lcom/bapis/bilibili/app/playurl/v1/PlayViewReq;->getDownload()I
+ 
++    move-result p0
++
++    invoke-static {p3, p0}, Lapp/revanced/bilibili/ext/MultiThreadStreamHook;->onPlayViewUgc(Lcom/bapis/bilibili/app/playurl/v1/PlayViewReply;I)V
++
+     .line 176
+     .line 177
+     .line 178

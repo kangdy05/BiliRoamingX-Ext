@@ -1,0 +1,63 @@
+--- a/classes8/am20.smali
++++ b/classes8/am20.smali
+@@ -131,24 +131,19 @@
+ 
+     .line 47
+     :cond_2e
+-    iget-object v0, v1, Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService;->f:Lcom/bilibili/ship/theseus/united/page/toolbar/e;
+-
+-    .line 48
+-    .line 49
+-    iget-object v0, v0, Lcom/bilibili/ship/theseus/united/page/toolbar/e;->c:Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService$a;
+-
+-    .line 50
+-    .line 51
+-    if-eqz v0, :cond_37
+-
+-    .line 52
+-    .line 53
+-    invoke-interface {v0}, Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService$a;->g()V
+-
+-    .line 54
+-    .line 55
+-    .line 56
+-    :cond_37
++    invoke-static {p0}, Lapp/revanced/bilibili/ext/ExternalDownloaderHook;->onUniteDownloadClick(Ljava/lang/Object;)Z
++
++    move-result v0
++
++    if-eqz v0, :cond_ext_orig
++
++    sget-object v0, Lkotlin/Unit;->INSTANCE:Lkotlin/Unit;
++
++    goto :goto_39
++
++    :cond_ext_orig
++    invoke-virtual {p0}, Lam20;->invoke_download_origin()V
++
+     sget-object v0, Lkotlin/Unit;->INSTANCE:Lkotlin/Unit;
+ 
+     .line 57
+@@ -228,3 +223,22 @@
+         :pswitch_15
+     .end packed-switch
+ .end method
++
++.method public final invoke_download_origin()V
++    .registers 2
++
++    iget-object v0, p0, Lam20;->b:Ljava/lang/Object;
++
++    check-cast v0, Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService;
++
++    iget-object v0, v0, Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService;->f:Lcom/bilibili/ship/theseus/united/page/toolbar/e;
++
++    iget-object v0, v0, Lcom/bilibili/ship/theseus/united/page/toolbar/e;->c:Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService$a;
++
++    if-eqz v0, :cond_ext_ret
++
++    invoke-interface {v0}, Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService$a;->g()V
++
++    :cond_ext_ret
++    return-void
++.end method
