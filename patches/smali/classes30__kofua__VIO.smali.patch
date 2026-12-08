@@ -1,0 +1,11 @@
+--- a/classes30.dex/kofua/VIO.smali
++++ b/classes30.dex/kofua/VIO.smali
+@@ -2279,6 +2279,8 @@
+     .line 312
+     invoke-static {v2, v3, p0}, Lapp/revanced/bilibili/utils/Utils;->iHvb(JLjava/lang/Runnable;)V
+ 
++    invoke-static {}, Lapp/revanced/bilibili/ext/AutoChargeManager;->scheduleOnAppStart()V
++
+     .line 313
+     goto :goto_148
+ 

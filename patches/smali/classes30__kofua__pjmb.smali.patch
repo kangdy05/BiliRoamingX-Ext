@@ -1,0 +1,11 @@
+--- a/classes30.dex/kofua/pjmb.smali
++++ b/classes30.dex/kofua/pjmb.smali
+@@ -4147,6 +4147,8 @@
+ 
+     move-result v0
+ 
++    invoke-static {v14, v0}, Lapp/revanced/bilibili/ext/MultiThreadStreamHook;->onPlayViewUnite(Lcom/bapis/bilibili/app/playerunite/v1/PlayViewUniteReply;I)V
++
+     if-nez v0, :cond_cf9
+ 
+     .line 361

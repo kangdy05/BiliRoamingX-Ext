@@ -1,0 +1,14 @@
+build-work/
+out/
+*.apk
+*.idsig
+*.ks
+*.jks
+*.keystore
+*.jar
+*.class
+*.dex
+*.so
+__pycache__/
+*.pyc
+.DS_Store

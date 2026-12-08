@@ -1,0 +1,43 @@
+--- a/classes15.dex/Cj1/L.smali
++++ b/classes35.dex (relocated from classes15.dex)/Cj1/L.smali
+@@ -123,6 +123,17 @@
+ 
+     .line 43
+     :cond_2a
++    invoke-static {p0}, Lapp/revanced/bilibili/ext/ExternalDownloaderHook;->onUniteDownloadClick(Ljava/lang/Object;)Z
++
++    move-result v1
++
++    if-eqz v1, :cond_ext_orig
++
++    sget-object v0, Lkotlin/Unit;->INSTANCE:Lkotlin/Unit;
++
++    goto :goto_35
++
++    :cond_ext_orig
+     iget-object v0, v0, Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService;->g:Lcom/bilibili/ship/theseus/united/page/toolbar/j;
+ 
+     .line 44
+@@ -381,3 +392,22 @@
+         :pswitch_11
+     .end packed-switch
+ .end method
++
++.method public final invoke_download_origin()V
++    .registers 2
++
++    iget-object v0, p0, LCj1/L;->c:Ljava/lang/Object;
++
++    check-cast v0, Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService;
++
++    iget-object v0, v0, Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService;->g:Lcom/bilibili/ship/theseus/united/page/toolbar/j;
++
++    iget-object v0, v0, Lcom/bilibili/ship/theseus/united/page/toolbar/j;->c:Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService$a;
++
++    if-eqz v0, :cond_ext_ret
++
++    invoke-interface {v0}, Lcom/bilibili/ship/theseus/united/page/toolbar/MenuService$a;->k()V
++
++    :cond_ext_ret
++    return-void
++.end method

@@ -1,0 +1,11 @@
+--- a/classes30.dex/app/revanced/bilibili/settings/fragments/MiscFragment.smali
++++ b/classes30.dex/app/revanced/bilibili/settings/fragments/MiscFragment.smali
+@@ -654,6 +654,8 @@
+     .line 1
+     invoke-super {p0, p1, p2}, Lkofua/PLkb;->onCreatePreferences(Landroid/os/Bundle;Ljava/lang/String;)V
+ 
++    invoke-static {p0}, Lapp/revanced/bilibili/ext/SettingsUiInjector;->onMisc(Lkofua/PLkb;)V
++
+     .line 2
+     .line 3
+     .line 4
