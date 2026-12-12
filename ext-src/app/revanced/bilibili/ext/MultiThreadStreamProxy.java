@@ -2,11 +2,12 @@ package app.revanced.bilibili.ext;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
@@ -16,14 +17,14 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -33,25 +34,48 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Localhost HTTP/1.1 multi-threaded streaming proxy for Bilibili video playback.
- * Uses parallel HTTP/1.1 Range requests over independent TCP connections to bypass
- * single-connection CDN throttling (~1 MB/s) while keeping RAM usage bounded.
+ *
+ * Key design properties:
+ * 1. Pure HTTP/1.1 persistent socket pool (Http11Pool) over raw Socket/SSLSocket:
+ *    completely avoids Android OkHttp/HttpURLConnection HTTP/2 (h2) multiplexing
+ *    all workers onto a single TCP connection, while reusing TCP+TLS sockets across chunks.
+ * 2. Per-stream aligned sliding-window prefetcher (StreamPrefetcher):
+ *    accelerates BOTH open-ended streaming (Range: bytes=0-) AND sequential bounded
+ *    Range requests (e.g. 128KB/256KB/512KB DASH/cache segments) with bounded RAM.
+ * 3. Straggler hedging: if the head chunk stalls > HEDGE_WAIT_MS, launches a parallel
+ *    hedge request on a fresh socket / alternate CDN and cancels the slower twin.
+ * 4. URL optimization: deprioritizes slow PCDN/MCDN hosts behind real UPOS CDNs,
+ *    safely strips unsigned bw= server throttle parameters (preserving original URL
+ *    as fallback), and supports ~rN proxy retry variants so player failover stays proxied.
  */
 public final class MultiThreadStreamProxy {
     private static final String DEFAULT_UA = "Bilibili Freedoooooom/MarkII";
     private static final String DEFAULT_REFERER = "https://www.bilibili.com/";
     private static final int MAX_ENTRIES = 512;
-    private static final int SMALL_PROBE_LIMIT = 256 * 1024;
-    private static final int FIRST_CHUNK_CAP = 256 * 1024;
-    private static final int CONNECT_TIMEOUT_MS = 10000;
-    private static final int READ_TIMEOUT_MS = 15000;
+    private static final int MAX_ACTIVE_PREFETCHERS = 3;
+    private static final long PREFETCHER_IDLE_EVICT_MS = 20000L;
+    private static final int TINY_PROBE_LIMIT = 32 * 1024;
+    private static final int INITIAL_PROBE_CHUNK = 128 * 1024;
+    private static final int MAX_PREFETCH_BYTES_PER_STREAM = 10 * 1024 * 1024;
+    private static final int CONNECT_TIMEOUT_MS = 4500;
+    private static final int READ_TIMEOUT_MS = 8000;
+    private static final long HEDGE_WAIT_MS = 2200L;
+    private static final long CHUNK_TOTAL_WAIT_MS = 18000L;
     private static final int MAX_REDIRECTS = 5;
     private static final int MAX_RETRIES_PER_CHUNK = 3;
+    private static final int MAX_IDLE_PER_HOST = 24;
+    private static final int MAX_IDLE_TOTAL = 64;
+    private static final long IDLE_CONN_TTL_MS = 40000L;
 
     private static final Pattern RANGE_PATTERN = Pattern.compile("bytes=(\\d*)-(\\d*)");
     private static final Pattern CONTENT_RANGE_PATTERN = Pattern.compile("bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)");
+    private static final Pattern IPV4_PATTERN = Pattern.compile("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$");
 
     private static volatile MultiThreadStreamProxy sInstance;
 
@@ -60,77 +84,642 @@ public final class MultiThreadStreamProxy {
     private final AtomicBoolean mRunning = new AtomicBoolean(true);
     private final AtomicLong mTokenSeq = new AtomicLong(1L);
     private final Map<String, StreamEntry> mEntries;
+    private final LinkedHashMap<String, StreamPrefetcher> mActivePrefetchers =
+            new LinkedHashMap<String, StreamPrefetcher>(8, 0.75f, true);
     private final ThreadPoolExecutor mAcceptExecutor;
     private final ThreadPoolExecutor mWorkerExecutor;
+    private final Http11Pool mHttpPool = new Http11Pool();
 
     private volatile int mDefaultThreads = 6;
     private volatile int mDefaultChunkBytes = 512 * 1024;
     private volatile boolean mStandaloneMode = false;
 
     public static final class StreamEntry {
+        public final String token;
         public final List<String> urls;
         public volatile long contentLength = -1L;
         public volatile String contentType = "video/mp4";
         public volatile boolean rangeUnsupported = false;
+        final AtomicInteger preferredIdx = new AtomicInteger(0);
+        final AtomicBoolean loggedOpen = new AtomicBoolean(false);
+        volatile StreamPrefetcher prefetcher;
 
-        public StreamEntry(List<String> urls) {
+        public StreamEntry(String token, List<String> urls) {
+            this.token = token;
             this.urls = urls;
         }
-    }
 
-    private static final class ChunkResult {
-        final byte[] data;
-        final long totalLength;
-        final String contentType;
-        final boolean isFull200;
-        final HttpURLConnection passthroughConn;
-        final InputStream passthroughStream;
-
-        ChunkResult(byte[] data, long totalLength, String contentType) {
-            this.data = data;
-            this.totalLength = totalLength;
-            this.contentType = contentType;
-            this.isFull200 = false;
-            this.passthroughConn = null;
-            this.passthroughStream = null;
+        void rotatePreferred(int shift) {
+            int n = urls.size();
+            if (n <= 1 || shift <= 0) return;
+            int cur = preferredIdx.get();
+            preferredIdx.compareAndSet(cur, (cur + shift) % n);
         }
 
-        ChunkResult(HttpURLConnection conn, InputStream stream, long totalLength, String contentType) {
-            this.data = null;
-            this.totalLength = totalLength;
-            this.contentType = contentType;
-            this.isFull200 = true;
-            this.passthroughConn = conn;
-            this.passthroughStream = stream;
+        /** Returns an index offset pointing to a different non-PCDN host if available, else 1. */
+        int nextDistinctHostOffset() {
+            int n = urls.size();
+            if (n <= 1) return 0;
+            int cur = preferredIdx.get() % n;
+            String curHost = safeHost(urls.get(cur));
+            for (int off = 1; off < n; off++) {
+                String cand = urls.get((cur + off) % n);
+                if (!isPcdnUrl(cand) && !curHost.equalsIgnoreCase(safeHost(cand))) {
+                    return off;
+                }
+            }
+            return 1;
         }
     }
 
-    private static final class Session {
+    /** Tracks sockets owned by a single client request or chunk download so cancellation unblocks I/O immediately. */
+    private interface ConnTracker {
+        boolean isCancelled();
+        void register(PooledConn conn);
+        void unregister(PooledConn conn);
+    }
+
+    private static final class ClientSession implements ConnTracker {
         final AtomicBoolean cancelled = new AtomicBoolean(false);
-        final Set<HttpURLConnection> activeConns = Collections.newSetFromMap(new ConcurrentHashMap<HttpURLConnection, Boolean>());
+        final Set<PooledConn> activeConns = Collections.newSetFromMap(new ConcurrentHashMap<PooledConn, Boolean>());
 
-        void register(HttpURLConnection conn) {
+        @Override
+        public boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        @Override
+        public void register(PooledConn conn) {
+            if (conn == null) return;
             if (cancelled.get()) {
-                safeDisconnect(conn);
+                conn.close();
                 return;
             }
             activeConns.add(conn);
             if (cancelled.get()) {
                 activeConns.remove(conn);
-                safeDisconnect(conn);
+                conn.close();
             }
         }
 
-        void unregister(HttpURLConnection conn) {
-            activeConns.remove(conn);
+        @Override
+        public void unregister(PooledConn conn) {
+            if (conn != null) activeConns.remove(conn);
         }
 
         void cancel() {
             if (cancelled.compareAndSet(false, true)) {
-                for (HttpURLConnection c : activeConns) {
-                    safeDisconnect(c);
+                for (PooledConn c : activeConns) {
+                    c.close();
                 }
                 activeConns.clear();
+            }
+        }
+    }
+
+    private static final class PooledConn {
+        final String poolKey;
+        final Socket socket;
+        final BufferedInputStream in;
+        final OutputStream out;
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        volatile long lastUsedMs;
+        boolean fromPool;
+
+        PooledConn(String poolKey, Socket socket) throws IOException {
+            this.poolKey = poolKey;
+            this.socket = socket;
+            this.in = new BufferedInputStream(socket.getInputStream(), 65536);
+            this.out = socket.getOutputStream();
+            this.lastUsedMs = System.currentTimeMillis();
+            this.fromPool = false;
+        }
+
+        boolean isClosed() {
+            return closed.get() || socket.isClosed();
+        }
+
+        void close() {
+            if (closed.compareAndSet(false, true)) {
+                try { socket.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private final class Http11Pool {
+        private final Map<String, ArrayDeque<PooledConn>> mIdle = new HashMap<String, ArrayDeque<PooledConn>>();
+        private int mTotalIdle = 0;
+
+        PooledConn borrow(String scheme, String host, int port, boolean forceFresh) throws IOException {
+            String key = scheme + "://" + host.toLowerCase(Locale.ROOT) + ":" + port;
+            if (!forceFresh) {
+                long now = System.currentTimeMillis();
+                PooledConn candidate = null;
+                synchronized (mIdle) {
+                    ArrayDeque<PooledConn> q = mIdle.get(key);
+                    if (q != null) {
+                        while (!q.isEmpty()) {
+                            PooledConn c = q.pollFirst();
+                            mTotalIdle--;
+                            if (c == null) continue;
+                            if (!c.isClosed() && (now - c.lastUsedMs) < IDLE_CONN_TTL_MS) {
+                                candidate = c;
+                                break;
+                            }
+                            c.close();
+                        }
+                        if (q.isEmpty()) {
+                            mIdle.remove(key);
+                        }
+                    }
+                }
+                if (candidate != null) {
+                    candidate.fromPool = true;
+                    try {
+                        candidate.socket.setSoTimeout(READ_TIMEOUT_MS);
+                        return candidate;
+                    } catch (Throwable t) {
+                        candidate.close();
+                    }
+                }
+            }
+            return createFresh(key, scheme, host, port);
+        }
+
+        private PooledConn createFresh(String key, String scheme, String host, int port) throws IOException {
+            Socket raw = new Socket();
+            try {
+                raw.setTcpNoDelay(true);
+                try { raw.setReceiveBufferSize(256 * 1024); } catch (Throwable ignored) {}
+                raw.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
+                raw.setSoTimeout(READ_TIMEOUT_MS);
+
+                if ("https".equals(scheme)) {
+                    SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                    // Passing host enables TLS SNI while keeping pure HTTP/1.1 (no h2 ALPN multiplexing!)
+                    SSLSocket ssl = (SSLSocket) factory.createSocket(raw, host, port, true);
+                    ssl.setUseClientMode(true);
+                    ssl.setSoTimeout(READ_TIMEOUT_MS);
+                    try {
+                        SSLParameters params = ssl.getSSLParameters();
+                        params.setEndpointIdentificationAlgorithm("HTTPS");
+                        ssl.setSSLParameters(params);
+                    } catch (Throwable ignored) {}
+                    ssl.startHandshake();
+                    return new PooledConn(key, ssl);
+                }
+                return new PooledConn(key, raw);
+            } catch (IOException e) {
+                try { raw.close(); } catch (Throwable ignored) {}
+                throw e;
+            } catch (Throwable t) {
+                try { raw.close(); } catch (Throwable ignored) {}
+                throw new IOException("Connect failed to " + host + ":" + port + ": " + t.getMessage(), t);
+            }
+        }
+
+        void release(PooledConn conn) {
+            if (conn == null) return;
+            if (!mRunning.get() || conn.isClosed()) {
+                conn.close();
+                return;
+            }
+            conn.lastUsedMs = System.currentTimeMillis();
+            PooledConn evicted = null;
+            synchronized (mIdle) {
+                ArrayDeque<PooledConn> q = mIdle.get(conn.poolKey);
+                if (q == null) {
+                    q = new ArrayDeque<PooledConn>();
+                    mIdle.put(conn.poolKey, q);
+                }
+                if (q.size() >= MAX_IDLE_PER_HOST) {
+                    evicted = q.pollLast();
+                    if (evicted != null) mTotalIdle--;
+                }
+                q.addFirst(conn);
+                mTotalIdle++;
+                if (mTotalIdle > MAX_IDLE_TOTAL) {
+                    evictOldestLocked();
+                }
+            }
+            if (evicted != null) {
+                evicted.close();
+            }
+        }
+
+        private void evictOldestLocked() {
+            String oldestKey = null;
+            PooledConn oldestConn = null;
+            for (Map.Entry<String, ArrayDeque<PooledConn>> e : mIdle.entrySet()) {
+                PooledConn tail = e.getValue().peekLast();
+                if (tail != null && (oldestConn == null || tail.lastUsedMs < oldestConn.lastUsedMs)) {
+                    oldestConn = tail;
+                    oldestKey = e.getKey();
+                }
+            }
+            if (oldestKey != null) {
+                ArrayDeque<PooledConn> q = mIdle.get(oldestKey);
+                if (q != null) {
+                    PooledConn removed = q.pollLast();
+                    if (removed != null) {
+                        mTotalIdle--;
+                        removed.close();
+                    }
+                    if (q.isEmpty()) mIdle.remove(oldestKey);
+                }
+            }
+        }
+
+        void closeAll() {
+            List<PooledConn> all = new ArrayList<PooledConn>();
+            synchronized (mIdle) {
+                for (ArrayDeque<PooledConn> q : mIdle.values()) {
+                    all.addAll(q);
+                }
+                mIdle.clear();
+                mTotalIdle = 0;
+            }
+            for (PooledConn c : all) {
+                c.close();
+            }
+        }
+    }
+
+    private final class HttpResponse {
+        final int code;
+        final Map<String, String> headers;
+        final long contentLength;
+        final boolean chunked;
+        final boolean serverClose;
+        final PooledConn conn;
+        final ConnTracker tracker;
+
+        HttpResponse(int code, Map<String, String> headers, long contentLength,
+                     boolean chunked, boolean serverClose, PooledConn conn, ConnTracker tracker) {
+            this.code = code;
+            this.headers = headers;
+            this.contentLength = contentLength;
+            this.chunked = chunked;
+            this.serverClose = serverClose;
+            this.conn = conn;
+            this.tracker = tracker;
+        }
+
+        String header(String lowerKey) {
+            return headers.get(lowerKey);
+        }
+
+        void finishReusable() {
+            if (tracker != null) tracker.unregister(conn);
+            if (!serverClose && !conn.isClosed() && (tracker == null || !tracker.isCancelled())) {
+                mHttpPool.release(conn);
+            } else {
+                conn.close();
+            }
+        }
+
+        void abort() {
+            if (tracker != null) tracker.unregister(conn);
+            conn.close();
+        }
+    }
+
+    private static final class ChunkSlot implements ConnTracker {
+        final long chunkIdx;
+        final long start;
+        final long end;
+        final int expectedLen;
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final Set<PooledConn> activeConns = Collections.newSetFromMap(new ConcurrentHashMap<PooledConn, Boolean>());
+
+        // Guarded by 'this'
+        byte[] data;
+        IOException error;
+        boolean done;
+        boolean hedged;
+        int runningWorkers;
+
+        ChunkSlot(long chunkIdx, long start, long end) {
+            this.chunkIdx = chunkIdx;
+            this.start = start;
+            this.end = end;
+            this.expectedLen = (int) (end - start + 1L);
+            this.runningWorkers = 1;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return cancelled.get() || done;
+        }
+
+        @Override
+        public void register(PooledConn conn) {
+            if (conn == null) return;
+            if (cancelled.get() || done) {
+                conn.close();
+                return;
+            }
+            activeConns.add(conn);
+            if (cancelled.get() || done) {
+                activeConns.remove(conn);
+                conn.close();
+            }
+        }
+
+        @Override
+        public void unregister(PooledConn conn) {
+            if (conn != null) activeConns.remove(conn);
+        }
+
+        /** Called AFTER the winning worker has already unregistered & released its reusable socket. */
+        void complete(byte[] bytes) {
+            boolean won = false;
+            synchronized (this) {
+                if (!done && !cancelled.get()) {
+                    this.data = bytes;
+                    this.done = true;
+                    won = true;
+                    this.notifyAll();
+                }
+            }
+            if (won) {
+                closeActiveConns();
+            }
+        }
+
+        void workerFailed(IOException err) {
+            synchronized (this) {
+                runningWorkers--;
+                if (!done && runningWorkers <= 0) {
+                    this.error = err;
+                    this.done = true;
+                    this.notifyAll();
+                }
+            }
+        }
+
+        void cancel() {
+            if (cancelled.compareAndSet(false, true)) {
+                synchronized (this) {
+                    if (!done) {
+                        this.error = new IOException("Chunk cancelled");
+                        this.done = true;
+                        this.notifyAll();
+                    }
+                }
+                closeActiveConns();
+            }
+        }
+
+        private void closeActiveConns() {
+            for (PooledConn c : activeConns) {
+                c.close();
+            }
+            activeConns.clear();
+        }
+    }
+
+    private final class StreamPrefetcher {
+        final StreamEntry entry;
+        final int chunkSize;
+        final Map<Long, ChunkSlot> slots = new HashMap<Long, ChunkSlot>();
+        final AtomicInteger activeReaders = new AtomicInteger(0);
+        final AtomicLong bytesServed = new AtomicLong(0L);
+        final AtomicInteger hedgesTriggered = new AtomicInteger(0);
+        volatile long lastAccessMs = System.currentTimeMillis();
+        long lastRequestedChunk = -1L;
+
+        StreamPrefetcher(StreamEntry entry, int chunkSize) {
+            this.entry = entry;
+            this.chunkSize = chunkSize;
+        }
+
+        ChunkSlot ensureWindowAndGet(long targetChunk, long totalLen, int threads,
+                                     Map<String, String> headers) {
+            final int maxWindowByRam = Math.max(2, MAX_PREFETCH_BYTES_PER_STREAM / chunkSize);
+            final int window = Math.max(2, Math.min(threads, maxWindowByRam));
+            final long maxChunkIdx = (totalLen - 1L) / chunkSize;
+
+            List<ChunkSlot> toCancel = null;
+            List<ChunkSlot> toSubmit = null;
+            ChunkSlot targetSlot;
+
+            synchronized (this) {
+                lastAccessMs = System.currentTimeMillis();
+                boolean isJump = lastRequestedChunk >= 0
+                        && (targetChunk < lastRequestedChunk - 1 || targetChunk > lastRequestedChunk + window + 2);
+
+                if (isJump) {
+                    Iterator<Map.Entry<Long, ChunkSlot>> it = slots.entrySet().iterator();
+                    while (it.hasNext()) {
+                        Map.Entry<Long, ChunkSlot> e = it.next();
+                        long idx = e.getKey().longValue();
+                        if (idx < targetChunk || idx >= targetChunk + window) {
+                            if (toCancel == null) toCancel = new ArrayList<ChunkSlot>();
+                            toCancel.add(e.getValue());
+                            it.remove();
+                        }
+                    }
+                } else {
+                    // Evict chunks strictly behind current read position (keep 1 behind if small)
+                    long evictBefore = (activeReaders.get() <= 1) ? targetChunk : (targetChunk - 2);
+                    Iterator<Map.Entry<Long, ChunkSlot>> it = slots.entrySet().iterator();
+                    while (it.hasNext()) {
+                        Map.Entry<Long, ChunkSlot> e = it.next();
+                        if (e.getKey().longValue() < evictBefore) {
+                            if (toCancel == null) toCancel = new ArrayList<ChunkSlot>();
+                            toCancel.add(e.getValue());
+                            it.remove();
+                        }
+                    }
+                }
+
+                // Schedule aligned sliding window [targetChunk .. targetChunk + window - 1]
+                long endChunk = Math.min(maxChunkIdx, targetChunk + window - 1L);
+                for (long idx = targetChunk; idx <= endChunk; idx++) {
+                    ChunkSlot existing = slots.get(Long.valueOf(idx));
+                    if (existing != null) {
+                        boolean dead;
+                        synchronized (existing) {
+                            dead = existing.cancelled.get() || (existing.done && existing.data == null);
+                        }
+                        if (!dead) continue;
+                        slots.remove(Long.valueOf(idx));
+                    }
+                    long cStart = idx * (long) chunkSize;
+                    long cEnd = Math.min(totalLen - 1L, cStart + chunkSize - 1L);
+                    ChunkSlot created = new ChunkSlot(idx, cStart, cEnd);
+                    slots.put(Long.valueOf(idx), created);
+                    if (toSubmit == null) toSubmit = new ArrayList<ChunkSlot>();
+                    toSubmit.add(created);
+                }
+
+                // Hard cap on retained slots
+                int hardCap = window + 2;
+                while (slots.size() > hardCap) {
+                    Long farthestKey = null;
+                    long farthestDist = -1L;
+                    for (Long k : slots.keySet()) {
+                        long kv = k.longValue();
+                        if (kv == targetChunk) continue;
+                        long dist = Math.abs(kv - targetChunk);
+                        if (dist > farthestDist) {
+                            farthestDist = dist;
+                            farthestKey = k;
+                        }
+                    }
+                    if (farthestKey == null) break;
+                    ChunkSlot rem = slots.remove(farthestKey);
+                    if (rem != null) {
+                        if (toCancel == null) toCancel = new ArrayList<ChunkSlot>();
+                        toCancel.add(rem);
+                    }
+                }
+
+                lastRequestedChunk = targetChunk;
+                targetSlot = slots.get(Long.valueOf(targetChunk));
+            }
+
+            if (toCancel != null) {
+                for (ChunkSlot s : toCancel) {
+                    s.cancel();
+                }
+            }
+            if (toSubmit != null) {
+                for (ChunkSlot s : toSubmit) {
+                    submitChunkWorker(s, headers, 0, false);
+                }
+            }
+            return targetSlot;
+        }
+
+        byte[] readChunk(long chunkIdx, long totalLen, int threads,
+                         Map<String, String> headers, ClientSession session) throws IOException {
+            ChunkSlot slot = ensureWindowAndGet(chunkIdx, totalLen, threads, headers);
+            if (slot == null) {
+                throw new IOException("Failed to allocate chunk slot " + chunkIdx);
+            }
+            byte[] bytes = awaitSlotWithHedge(slot, headers, session);
+            if (bytes != null) {
+                bytesServed.addAndGet(bytes.length);
+            }
+            return bytes;
+        }
+
+        /** Check if an aligned chunk is already present (cached or in-flight). */
+        boolean hasChunk(long chunkIdx) {
+            synchronized (this) {
+                ChunkSlot s = slots.get(Long.valueOf(chunkIdx));
+                if (s == null) return false;
+                synchronized (s) {
+                    return !s.cancelled.get() && (!s.done || s.data != null);
+                }
+            }
+        }
+
+        byte[] awaitSlotWithHedge(final ChunkSlot slot, final Map<String, String> headers,
+                                  final ClientSession session) throws IOException {
+            long startMs = System.currentTimeMillis();
+            boolean hedgeLaunched = false;
+
+            while (true) {
+                if (session.isCancelled()) {
+                    throw new IOException("Client cancelled");
+                }
+                boolean shouldLaunchHedge = false;
+                synchronized (slot) {
+                    if (slot.done) {
+                        if (slot.data != null) {
+                            return slot.data;
+                        }
+                        throw slot.error != null ? slot.error : new IOException("Chunk failed");
+                    }
+                    long elapsed = System.currentTimeMillis() - startMs;
+                    if (elapsed >= CHUNK_TOTAL_WAIT_MS) {
+                        throw new IOException("Chunk wait timeout after " + elapsed + "ms");
+                    }
+                    if (!hedgeLaunched && !slot.hedged && elapsed >= HEDGE_WAIT_MS) {
+                        slot.hedged = true;
+                        slot.runningWorkers++;
+                        hedgeLaunched = true;
+                        shouldLaunchHedge = true;
+                    } else {
+                        long waitMs = Math.min(250L, CHUNK_TOTAL_WAIT_MS - elapsed);
+                        if (!hedgeLaunched && !slot.hedged && elapsed < HEDGE_WAIT_MS) {
+                            waitMs = Math.min(waitMs, HEDGE_WAIT_MS - elapsed);
+                        }
+                        if (waitMs > 0) {
+                            try {
+                                slot.wait(waitMs);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException("Interrupted waiting for chunk", ie);
+                            }
+                        }
+                    }
+                }
+                if (shouldLaunchHedge) {
+                    hedgesTriggered.incrementAndGet();
+                    int hedgeOff = entry.nextDistinctHostOffset();
+                    submitChunkWorker(slot, headers, hedgeOff, true);
+                }
+            }
+        }
+
+        void submitChunkWorker(final ChunkSlot slot, final Map<String, String> headers,
+                               final int attemptOffset, final boolean forceFresh) {
+            try {
+                mWorkerExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (slot.isCancelled()) {
+                            slot.workerFailed(new IOException("Cancelled before start"));
+                            return;
+                        }
+                        try {
+                            byte[] data = fetchRangeBytes(entry, headers, slot.start, slot.end, slot, attemptOffset, forceFresh);
+                            slot.complete(data);
+                        } catch (IOException e) {
+                            slot.workerFailed(e);
+                        } catch (Throwable t) {
+                            slot.workerFailed(new IOException("Worker error: " + t.getMessage(), t));
+                        }
+                    }
+                });
+            } catch (Throwable rejected) {
+                slot.workerFailed(new IOException("Worker pool rejected: " + rejected.getMessage()));
+            }
+        }
+
+        void cancelInFlight() {
+            List<ChunkSlot> toCancel = new ArrayList<ChunkSlot>();
+            synchronized (this) {
+                Iterator<Map.Entry<Long, ChunkSlot>> it = slots.entrySet().iterator();
+                while (it.hasNext()) {
+                    ChunkSlot s = it.next().getValue();
+                    boolean inFlight;
+                    synchronized (s) {
+                        inFlight = !s.done;
+                    }
+                    if (inFlight) {
+                        toCancel.add(s);
+                        it.remove();
+                    }
+                }
+            }
+            for (ChunkSlot s : toCancel) {
+                s.cancel();
+            }
+        }
+
+        void clearAll() {
+            List<ChunkSlot> all;
+            synchronized (this) {
+                all = new ArrayList<ChunkSlot>(slots.values());
+                slots.clear();
+            }
+            for (ChunkSlot s : all) {
+                s.cancel();
             }
         }
     }
@@ -165,10 +754,6 @@ public final class MultiThreadStreamProxy {
 
     private MultiThreadStreamProxy(boolean standalone) throws IOException {
         this.mStandaloneMode = standalone;
-        try {
-            System.setProperty("http.keepAlive", "true");
-            System.setProperty("http.maxConnections", "32");
-        } catch (Throwable ignored) {}
 
         this.mEntries = Collections.synchronizedMap(new LinkedHashMap<String, StreamEntry>(128, 0.75f, true) {
             @Override
@@ -177,17 +762,19 @@ public final class MultiThreadStreamProxy {
             }
         });
 
-        this.mServerSocket = new ServerSocket(0, 32, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
+        this.mServerSocket = new ServerSocket(0, 64, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
         this.mPort = this.mServerSocket.getLocalPort();
 
         this.mAcceptExecutor = new ThreadPoolExecutor(
-                2, 24, 30L, TimeUnit.SECONDS,
+                4, 32, 30L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(64),
                 new NamedThreadFactory("BiliMT-Client-"));
         this.mAcceptExecutor.allowCoreThreadTimeOut(true);
 
+        // High corePoolSize with allowCoreThreadTimeOut so parallel workers spin up immediately
+        // without queuing behind LinkedBlockingQueue, yet shrink to 0 threads when idle!
         this.mWorkerExecutor = new ThreadPoolExecutor(
-                16, 48, 30L, TimeUnit.SECONDS,
+                32, 64, 25L, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<Runnable>(256),
                 new NamedThreadFactory("BiliMT-Worker-"));
         this.mWorkerExecutor.allowCoreThreadTimeOut(true);
@@ -202,7 +789,7 @@ public final class MultiThreadStreamProxy {
         acceptThread.start();
 
         if (!standalone) {
-            ExtPrefs.logI("MultiThreadStreamProxy listening on 127.0.0.1:" + mPort);
+            ExtPrefs.logI("MultiThreadStreamProxy (HTTP/1.1 Pool + Prefetch) listening on 127.0.0.1:" + mPort);
         }
     }
 
@@ -212,9 +799,16 @@ public final class MultiThreadStreamProxy {
 
     public void shutdown() {
         mRunning.set(false);
-        try {
-            mServerSocket.close();
-        } catch (Throwable ignored) {}
+        try { mServerSocket.close(); } catch (Throwable ignored) {}
+        List<StreamPrefetcher> pfs;
+        synchronized (mActivePrefetchers) {
+            pfs = new ArrayList<StreamPrefetcher>(mActivePrefetchers.values());
+            mActivePrefetchers.clear();
+        }
+        for (StreamPrefetcher pf : pfs) {
+            pf.clearAll();
+        }
+        mHttpPool.closeAll();
         mAcceptExecutor.shutdownNow();
         mWorkerExecutor.shutdownNow();
     }
@@ -232,23 +826,13 @@ public final class MultiThreadStreamProxy {
             return primaryUrl;
         }
 
-        List<String> candidates = new ArrayList<String>();
-        candidates.add(primaryUrl);
-        if (backupUrls != null) {
-            for (String b : backupUrls) {
-                if (b != null && !b.isEmpty() && !b.equals(primaryUrl)) {
-                    String bl = b.toLowerCase(Locale.ROOT);
-                    if ((bl.startsWith("http://") || bl.startsWith("https://"))
-                            && !bl.startsWith("http://127.0.0.1:" + mPort + "/mt/")
-                            && (mStandaloneMode || (!bl.startsWith("http://127.0.0.1") && !bl.startsWith("http://localhost")))) {
-                        candidates.add(b);
-                    }
-                }
-            }
+        List<String> candidates = buildCandidateUrls(primaryUrl, backupUrls, mPort, mStandaloneMode);
+        if (candidates.isEmpty()) {
+            return primaryUrl;
         }
 
         String token = Long.toHexString(mTokenSeq.getAndIncrement()) + "_" + Integer.toHexString(primaryUrl.hashCode());
-        mEntries.put(token, new StreamEntry(candidates));
+        mEntries.put(token, new StreamEntry(token, candidates));
 
         // Preserve filename extension (.m4s/.mp4/.flv) and query params (deadline=, etc.)
         String fileName = "stream.m4s";
@@ -274,12 +858,180 @@ public final class MultiThreadStreamProxy {
         return sb.toString();
     }
 
+    /** Creates a proxy retry URL variant (/mt/<token>~r1/...) for backup_url0 so player retry stays multi-threaded. */
+    public String makeRetryVariant(String proxyUrl, int retryIndex) {
+        if (proxyUrl == null || retryIndex <= 0) return proxyUrl;
+        String prefix = "http://127.0.0.1:" + mPort + "/mt/";
+        if (!proxyUrl.startsWith(prefix)) return proxyUrl;
+        int tokenStart = prefix.length();
+        int slash = proxyUrl.indexOf('/', tokenStart);
+        if (slash <= tokenStart) return proxyUrl;
+        String tok = proxyUrl.substring(tokenStart, slash);
+        int tilde = tok.indexOf('~');
+        if (tilde > 0) tok = tok.substring(0, tilde);
+        return prefix + tok + "~r" + retryIndex + proxyUrl.substring(slash);
+    }
+
+    public static List<String> buildCandidateUrls(String primaryUrl, List<String> backupUrls,
+                                                  int selfPort, boolean standalone) {
+        List<String> raw = new ArrayList<String>();
+        addIfValid(raw, primaryUrl, selfPort, standalone);
+        if (backupUrls != null) {
+            for (String b : backupUrls) {
+                addIfValid(raw, b, selfPort, standalone);
+            }
+        }
+        List<String> cdnOrig = new ArrayList<String>();
+        List<String> pcdnOrig = new ArrayList<String>();
+        for (String u : raw) {
+            if (isPcdnUrl(u)) {
+                pcdnOrig.add(u);
+            } else {
+                cdnOrig.add(u);
+            }
+        }
+        // Order: preserve CDN priority (with unsigned bw= stripped first), then original unmodified CDNs, then PCDN fallbacks
+        List<String> ordered = new ArrayList<String>();
+        Set<String> seen = new HashSet<String>();
+        for (String u : cdnOrig) {
+            String fast = stripThrottleBw(u);
+            if (seen.add(fast)) {
+                ordered.add(fast);
+            }
+        }
+        for (String u : cdnOrig) {
+            if (seen.add(u)) {
+                ordered.add(u);
+            }
+        }
+        for (String u : pcdnOrig) {
+            if (seen.add(u)) {
+                ordered.add(u);
+            }
+        }
+        return ordered;
+    }
+
+    private static void addIfValid(List<String> dst, String u, int selfPort, boolean standalone) {
+        if (u == null || u.isEmpty()) return;
+        String l = u.toLowerCase(Locale.ROOT);
+        if (!l.startsWith("http://") && !l.startsWith("https://")) return;
+        if (selfPort > 0 && l.startsWith("http://127.0.0.1:" + selfPort + "/mt/")) return;
+        if (!standalone && (l.startsWith("http://127.0.0.1") || l.startsWith("http://localhost"))) return;
+        if (!dst.contains(u)) dst.add(u);
+    }
+
+    public static boolean isPcdnUrl(String url) {
+        if (url == null) return false;
+        String lower = url.toLowerCase(Locale.ROOT);
+        if (lower.contains(".mcdn.bilivideo") || lower.contains("szbdyd.com") || lower.contains("edge.mountaintoys.cn")) {
+            return true;
+        }
+        try {
+            URI uri = URI.create(url);
+            String host = uri.getHost();
+            if (host != null && IPV4_PATTERN.matcher(host).matches() && !"127.0.0.1".equals(host)) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /**
+     * Safely strips the Bilibili CDN bw= bandwidth cap query parameter ONLY when bw is NOT
+     * listed in uparams= (i.e., not covered by upsig HMAC). Never re-encodes other params.
+     */
+    public static String stripThrottleBw(String url) {
+        if (url == null) return null;
+        int qIdx = url.indexOf('?');
+        if (qIdx < 0) return url;
+        int hIdx = url.indexOf('#', qIdx + 1);
+        String query = (hIdx >= 0) ? url.substring(qIdx + 1, hIdx) : url.substring(qIdx + 1);
+        if (query.isEmpty() || (!query.contains("bw=") && !query.contains("BW="))) {
+            return url;
+        }
+        String[] pairs = query.split("&", -1);
+        boolean hasBw = false;
+        for (String pair : pairs) {
+            int eq = pair.indexOf('=');
+            String k = eq >= 0 ? pair.substring(0, eq) : pair;
+            if ("uparams".equalsIgnoreCase(k) && eq >= 0) {
+                String val = pair.substring(eq + 1).replace("%2C", ",").replace("%2c", ",");
+                for (String signedKey : val.split(",")) {
+                    if ("bw".equalsIgnoreCase(signedKey.trim())) {
+                        return url; // bw is signed -> do not touch!
+                    }
+                }
+            } else if ("bw".equalsIgnoreCase(k)) {
+                hasBw = true;
+            }
+        }
+        if (!hasBw) return url;
+
+        StringBuilder sb = new StringBuilder(url.length());
+        sb.append(url, 0, qIdx + 1);
+        boolean first = true;
+        for (String pair : pairs) {
+            int eq = pair.indexOf('=');
+            String k = eq >= 0 ? pair.substring(0, eq) : pair;
+            if ("bw".equalsIgnoreCase(k)) continue;
+            if (!first) sb.append('&');
+            sb.append(pair);
+            first = false;
+        }
+        if (hIdx >= 0) {
+            sb.append(url, hIdx, url.length());
+        }
+        return sb.toString();
+    }
+
     private int getThreads() {
         return mStandaloneMode ? mDefaultThreads : ExtPrefs.getMtStreamThreads();
     }
 
     private int getChunkBytes() {
         return mStandaloneMode ? mDefaultChunkBytes : (ExtPrefs.getMtStreamChunkKb() * 1024);
+    }
+
+    private StreamPrefetcher getOrCreatePrefetcher(StreamEntry entry) {
+        StreamPrefetcher pf = entry.prefetcher;
+        if (pf != null) {
+            synchronized (mActivePrefetchers) {
+                mActivePrefetchers.get(entry.token); // touch LRU
+            }
+            return pf;
+        }
+        List<StreamPrefetcher> evicted = null;
+        synchronized (mActivePrefetchers) {
+            pf = entry.prefetcher;
+            if (pf == null) {
+                pf = new StreamPrefetcher(entry, getChunkBytes());
+                entry.prefetcher = pf;
+            }
+            mActivePrefetchers.put(entry.token, pf);
+
+            long now = System.currentTimeMillis();
+            Iterator<Map.Entry<String, StreamPrefetcher>> it = mActivePrefetchers.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, StreamPrefetcher> e = it.next();
+                StreamPrefetcher p = e.getValue();
+                if (p == pf) continue;
+                boolean idleExpired = p.activeReaders.get() == 0 && (now - p.lastAccessMs) > PREFETCHER_IDLE_EVICT_MS;
+                boolean overCap = mActivePrefetchers.size() > MAX_ACTIVE_PREFETCHERS && p.activeReaders.get() == 0;
+                if (idleExpired || overCap) {
+                    if (evicted == null) evicted = new ArrayList<StreamPrefetcher>();
+                    evicted.add(p);
+                    p.entry.prefetcher = null;
+                    it.remove();
+                }
+            }
+        }
+        if (evicted != null) {
+            for (StreamPrefetcher p : evicted) {
+                p.clearAll();
+            }
+        }
+        return pf;
     }
 
     private void acceptLoop() {
@@ -304,143 +1056,172 @@ public final class MultiThreadStreamProxy {
     }
 
     private void handleClient(Socket client) {
-        Session session = new Session();
         try {
             InputStream in = new BufferedInputStream(client.getInputStream(), 8192);
             OutputStream out = client.getOutputStream();
 
-            String requestLine = readLine(in);
-            if (requestLine == null || requestLine.isEmpty()) {
-                return;
-            }
-            String[] parts = requestLine.split(" ");
-            if (parts.length < 2) {
-                sendError(out, 400, "Bad Request");
-                return;
-            }
-            String method = parts[0].toUpperCase(Locale.ROOT);
-            String rawPath = parts[1];
+            // Support HTTP/1.1 persistent connections (keep-alive) on 127.0.0.1!
+            while (mRunning.get() && !client.isClosed()) {
+                try {
+                    client.setSoTimeout(15000);
+                } catch (Throwable ignored) {}
 
-            Map<String, String> reqHeaders = new HashMap<String, String>();
-            String line;
-            while ((line = readLine(in)) != null && !line.isEmpty()) {
-                int colon = line.indexOf(':');
-                if (colon > 0) {
-                    String k = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
-                    String v = line.substring(colon + 1).trim();
-                    reqHeaders.put(k, v);
+                String requestLine;
+                try {
+                    requestLine = readLine(in);
+                } catch (IOException e) {
+                    break; // Idle keep-alive timeout or client closed cleanly
                 }
-            }
+                if (requestLine == null || requestLine.isEmpty()) {
+                    break;
+                }
 
-            String token = extractToken(rawPath);
-            StreamEntry entry = token != null ? mEntries.get(token) : null;
-            if (entry == null) {
-                sendError(out, 404, "Not Found");
-                return;
-            }
+                try {
+                    client.setSoTimeout(30000);
+                } catch (Throwable ignored) {}
 
-            Map<String, String> upstreamHeaders = buildUpstreamHeaders(reqHeaders);
+                String[] parts = requestLine.split(" ");
+                if (parts.length < 2) {
+                    sendError(out, 400, "Bad Request");
+                    break;
+                }
+                String method = parts[0].toUpperCase(Locale.ROOT);
+                String rawPath = parts[1];
+                String httpVer = parts.length >= 3 ? parts[2] : "HTTP/1.1";
 
-            if ("HEAD".equals(method)) {
-                handleHead(entry, upstreamHeaders, session, out);
-                return;
-            }
-            if (!"GET".equals(method)) {
-                sendError(out, 405, "Method Not Allowed");
-                return;
-            }
-
-            String rangeHeader = reqHeaders.get("range");
-            boolean hasRange = false;
-            long reqStart = 0L;
-            long reqEnd = -1L;
-
-            if (rangeHeader != null && !rangeHeader.isEmpty()) {
-                Matcher m = RANGE_PATTERN.matcher(rangeHeader);
-                if (m.find()) {
-                    String sStart = m.group(1);
-                    String sEnd = m.group(2);
-                    if (!sStart.isEmpty()) {
-                        hasRange = true;
-                        reqStart = Long.parseLong(sStart);
-                        if (!sEnd.isEmpty()) {
-                            reqEnd = Long.parseLong(sEnd);
-                        }
-                    } else if (!sEnd.isEmpty()) {
-                        // Suffix range bytes=-N: pass through single request
-                        handleSinglePassThrough(entry, upstreamHeaders, rangeHeader, session, out);
-                        return;
+                Map<String, String> reqHeaders = new HashMap<String, String>();
+                String line;
+                while ((line = readLine(in)) != null && !line.isEmpty()) {
+                    int colon = line.indexOf(':');
+                    if (colon > 0) {
+                        String k = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                        String v = line.substring(colon + 1).trim();
+                        reqHeaders.put(k, v);
                     }
                 }
-            }
 
-            // Small bounded range probes (ftyp/moov/sidx): single fast pass-through (also learns totalLength!)
-            if (entry.rangeUnsupported || (hasRange && reqEnd >= reqStart && (reqEnd - reqStart + 1L) <= SMALL_PROBE_LIMIT)) {
-                handleSinglePassThrough(entry, upstreamHeaders, rangeHeader, session, out);
-                return;
-            }
+                boolean keepAlive = "HTTP/1.1".equalsIgnoreCase(httpVer)
+                        && !"close".equalsIgnoreCase(reqHeaders.get("connection"));
 
-            handleMultiThreadedGet(entry, upstreamHeaders, hasRange, reqStart, reqEnd, session, out);
+                String token = extractToken(rawPath);
+                int retryShift = extractRetryShift(rawPath);
+                StreamEntry entry = token != null ? mEntries.get(token) : null;
+                if (entry == null) {
+                    sendError(out, 404, "Not Found");
+                    break;
+                }
+                if (retryShift > 0) {
+                    entry.rotatePreferred(retryShift);
+                }
+
+                Map<String, String> upstreamHeaders = buildUpstreamHeaders(reqHeaders);
+                ClientSession session = new ClientSession();
+                try {
+                    if ("HEAD".equals(method)) {
+                        boolean ok = handleHead(entry, upstreamHeaders, session, out, keepAlive);
+                        if (!ok || !keepAlive) break;
+                        continue;
+                    }
+                    if (!"GET".equals(method)) {
+                        sendError(out, 405, "Method Not Allowed");
+                        break;
+                    }
+
+                    String rangeHeader = reqHeaders.get("range");
+                    boolean hasRange = false;
+                    long reqStart = 0L;
+                    long reqEnd = -1L;
+
+                    if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                        Matcher m = RANGE_PATTERN.matcher(rangeHeader);
+                        if (m.find()) {
+                            String sStart = m.group(1);
+                            String sEnd = m.group(2);
+                            if (!sStart.isEmpty()) {
+                                hasRange = true;
+                                reqStart = Long.parseLong(sStart);
+                                if (!sEnd.isEmpty()) {
+                                    reqEnd = Long.parseLong(sEnd);
+                                }
+                            } else if (!sEnd.isEmpty()) {
+                                boolean ok = handleSinglePassThrough(entry, upstreamHeaders, rangeHeader, session, out, keepAlive);
+                                if (!ok || !keepAlive) break;
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Tiny header probes (ftyp/moov/sidx <= 32KB at offset 0): single fast pooled request
+                    boolean isTinyHeaderProbe = hasRange && reqStart == 0L && reqEnd >= 0L
+                            && (reqEnd - reqStart + 1L) <= TINY_PROBE_LIMIT;
+                    if (entry.rangeUnsupported || isTinyHeaderProbe) {
+                        boolean ok = handleSinglePassThrough(entry, upstreamHeaders, rangeHeader, session, out, keepAlive);
+                        if (!ok || !keepAlive) break;
+                        continue;
+                    }
+
+                    boolean ok = handleMultiThreadedGet(entry, upstreamHeaders, hasRange, reqStart, reqEnd, session, out, keepAlive);
+                    if (!ok || !keepAlive) break;
+                } catch (IOException ioe) {
+                    session.cancel();
+                    break;
+                } catch (Throwable t) {
+                    session.cancel();
+                    if (!mStandaloneMode) {
+                        ExtPrefs.logE("MT proxy request error: " + token, t);
+                    }
+                    break;
+                } finally {
+                    session.cancel();
+                }
+            }
         } catch (Throwable ignored) {
-            // Client closed socket (normal during player seek/pause/exit)
         } finally {
-            session.cancel();
-            try {
-                client.close();
-            } catch (Throwable ignored) {}
+            try { client.close(); } catch (Throwable ignored) {}
         }
     }
 
-    private void handleHead(StreamEntry entry, Map<String, String> headers, Session session, OutputStream out) throws IOException {
-        if (entry.contentLength > 0) {
-            String resp = "HTTP/1.1 200 OK\r\n"
-                    + "Content-Type: " + entry.contentType + "\r\n"
-                    + "Content-Length: " + entry.contentLength + "\r\n"
-                    + "Accept-Ranges: bytes\r\n"
-                    + "Connection: close\r\n\r\n";
-            out.write(resp.getBytes(StandardCharsets.US_ASCII));
-            out.flush();
-            return;
-        }
-        HttpURLConnection conn = openWithFailover(entry, headers, "bytes=0-0", session);
-        try {
-            int code = conn.getResponseCode();
-            String ct = conn.getContentType();
+    private boolean handleHead(StreamEntry entry, Map<String, String> headers,
+                               ClientSession session, OutputStream out, boolean keepAlive) throws IOException {
+        if (entry.contentLength <= 0) {
+            HttpResponse resp = openWithFailover(entry, headers, "bytes=0-0", session, 0, false);
+            String ct = resp.header("content-type");
             if (ct != null && !ct.isEmpty()) entry.contentType = ct;
-            long total = parseTotalLength(conn, code);
+            long total = parseTotalLength(resp);
             if (total > 0) entry.contentLength = total;
-
-            StringBuilder sb = new StringBuilder();
-            sb.append("HTTP/1.1 200 OK\r\n");
-            sb.append("Content-Type: ").append(entry.contentType).append("\r\n");
-            if (entry.contentLength > 0) {
-                sb.append("Content-Length: ").append(entry.contentLength).append("\r\n");
-            }
-            sb.append("Accept-Ranges: bytes\r\nConnection: close\r\n\r\n");
-            out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
-            out.flush();
-        } finally {
-            session.unregister(conn);
-            safeDisconnect(conn);
+            drainSmallAndFinish(resp);
         }
+        StringBuilder sb = new StringBuilder(192);
+        sb.append("HTTP/1.1 200 OK\r\n");
+        sb.append("Content-Type: ").append(entry.contentType).append("\r\n");
+        if (entry.contentLength > 0) {
+            sb.append("Content-Length: ").append(entry.contentLength).append("\r\n");
+        }
+        sb.append("Accept-Ranges: bytes\r\n");
+        sb.append("Connection: ").append(keepAlive ? "keep-alive" : "close").append("\r\n\r\n");
+        out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+        return true;
     }
 
-    private void handleSinglePassThrough(StreamEntry entry, Map<String, String> headers, String rangeHeader,
-                                         Session session, OutputStream out) throws IOException {
-        HttpURLConnection conn = openWithFailover(entry, headers, rangeHeader, session);
+    private boolean handleSinglePassThrough(StreamEntry entry, Map<String, String> headers, String rangeHeader,
+                                            ClientSession session, OutputStream out, boolean keepAlive) throws IOException {
+        HttpResponse resp = openWithFailover(entry, headers, rangeHeader, session, 0, false);
+        boolean canKeepAlive = false;
         try {
-            int code = conn.getResponseCode();
-            String ct = conn.getContentType();
+            int code = resp.code;
+            String ct = resp.header("content-type");
             if (ct != null && !ct.isEmpty()) entry.contentType = ct;
-            long total = parseTotalLength(conn, code);
+            long total = parseTotalLength(resp);
             if (total > 0) entry.contentLength = total;
             if (code == 200 && rangeHeader != null) {
                 entry.rangeUnsupported = true;
             }
 
-            long cl = conn.getContentLengthLong();
-            String contentRange = conn.getHeaderField("Content-Range");
+            long cl = resp.contentLength;
+            String contentRange = resp.header("content-range");
             String statusText = (code == 206) ? "Partial Content" : (code == 200 ? "OK" : "Error");
+            canKeepAlive = keepAlive && cl >= 0;
 
             StringBuilder sb = new StringBuilder(256);
             sb.append("HTTP/1.1 ").append(code).append(' ').append(statusText).append("\r\n");
@@ -452,94 +1233,101 @@ public final class MultiThreadStreamProxy {
             if (cl >= 0) {
                 sb.append("Content-Length: ").append(cl).append("\r\n");
             }
-            sb.append("Connection: close\r\n\r\n");
+            sb.append("Connection: ").append(canKeepAlive ? "keep-alive" : "close").append("\r\n\r\n");
             out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
 
-            InputStream is = (code >= 400) ? conn.getErrorStream() : conn.getInputStream();
-            if (is != null) {
-                byte[] buf = new byte[32768];
-                int n;
-                while (!session.cancelled.get() && (n = is.read(buf)) != -1) {
-                    out.write(buf, 0, n);
-                }
-                is.close();
-            }
+            boolean upstreamClean = copyUpstreamBodyToClient(resp, out, session);
             out.flush();
-        } finally {
-            session.unregister(conn);
-            safeDisconnect(conn);
+            if (upstreamClean) {
+                resp.finishReusable();
+            } else {
+                resp.abort();
+            }
+            return canKeepAlive;
+        } catch (IOException e) {
+            resp.abort();
+            throw e;
         }
     }
 
-    private void handleMultiThreadedGet(final StreamEntry entry, final Map<String, String> headers,
-                                        boolean hasRange, long reqStart, long reqEnd,
-                                        final Session session, OutputStream out) throws IOException {
+    private boolean handleMultiThreadedGet(final StreamEntry entry, final Map<String, String> headers,
+                                           boolean hasRange, long reqStart, long reqEnd,
+                                           final ClientSession session, OutputStream out,
+                                           boolean keepAlive) throws IOException {
         final int threads = getThreads();
         final int chunkSize = getChunkBytes();
-        final int firstChunkSize = Math.min(FIRST_CHUNK_CAP, chunkSize);
 
         long totalLen = entry.contentLength;
-        byte[] initialChunk = null;
-        long nextPos = reqStart;
+        byte[] initialProbe = null;
+        long cursor = reqStart;
 
-        // If we don't yet know totalLength, fetch first chunk (256KB) to learn totalLength & stream immediately!
+        // If totalLength isn't known yet, grab a fast 128KB probe to learn totalLength & feed first frame!
         if (totalLen <= 0) {
-            long probeEnd = (reqEnd >= reqStart) ? Math.min(reqEnd, reqStart + firstChunkSize - 1L) : (reqStart + firstChunkSize - 1L);
-            ChunkResult first = fetchFirstOrPassthrough(entry, headers, reqStart, probeEnd, session);
-            if (first.isFull200) {
-                // Upstream ignored Range -> stream directly without double fetch
-                entry.rangeUnsupported = true;
-                try {
+            long probeEnd = (reqEnd >= reqStart)
+                    ? Math.min(reqEnd, reqStart + INITIAL_PROBE_CHUNK - 1L)
+                    : (reqStart + INITIAL_PROBE_CHUNK - 1L);
+            String rangeVal = "bytes=" + reqStart + "-" + probeEnd;
+            HttpResponse resp = openWithFailover(entry, headers, rangeVal, session, 0, false);
+            try {
+                String ct = resp.header("content-type");
+                if (ct != null && !ct.isEmpty()) entry.contentType = ct;
+                if (resp.code == 200) {
+                    // Upstream ignored Range -> stream full 200 response directly
+                    entry.rangeUnsupported = true;
+                    boolean canKeep = keepAlive && resp.contentLength >= 0;
                     StringBuilder sb = new StringBuilder(256);
                     sb.append("HTTP/1.1 200 OK\r\n");
-                    sb.append("Content-Type: ").append(first.contentType).append("\r\n");
-                    if (first.totalLength >= 0) {
-                        sb.append("Content-Length: ").append(first.totalLength).append("\r\n");
+                    sb.append("Content-Type: ").append(entry.contentType).append("\r\n");
+                    if (resp.contentLength >= 0) {
+                        sb.append("Content-Length: ").append(resp.contentLength).append("\r\n");
                     }
-                    sb.append("Connection: close\r\n\r\n");
+                    sb.append("Connection: ").append(canKeep ? "keep-alive" : "close").append("\r\n\r\n");
                     out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
-                    byte[] buf = new byte[32768];
-                    int n;
-                    while (!session.cancelled.get() && (n = first.passthroughStream.read(buf)) != -1) {
-                        out.write(buf, 0, n);
-                    }
+                    boolean clean = copyUpstreamBodyToClient(resp, out, session);
                     out.flush();
-                } finally {
-                    try { first.passthroughStream.close(); } catch (Throwable ignored) {}
-                    session.unregister(first.passthroughConn);
-                    safeDisconnect(first.passthroughConn);
+                    if (clean) resp.finishReusable(); else resp.abort();
+                    return canKeep;
                 }
-                return;
+                if (resp.code != 206) {
+                    resp.abort();
+                    throw new IOException("Unexpected HTTP " + resp.code + " on initial probe");
+                }
+                totalLen = parseTotalLength(resp);
+                if (totalLen > 0) entry.contentLength = totalLen;
+                initialProbe = readResponseBodyBytes(resp, session);
+                resp.finishReusable();
+            } catch (IOException e) {
+                resp.abort();
+                throw e;
             }
-            totalLen = first.totalLength;
-            if (totalLen > 0) {
-                entry.contentLength = totalLen;
-            }
-            if (first.contentType != null && !first.contentType.isEmpty()) {
-                entry.contentType = first.contentType;
-            }
-            initialChunk = first.data;
-            nextPos = reqStart + initialChunk.length;
         }
 
         if (totalLen <= 0) {
-            handleSinglePassThrough(entry, headers, hasRange ? ("bytes=" + reqStart + "-") : null, session, out);
-            return;
+            return handleSinglePassThrough(entry, headers, hasRange ? ("bytes=" + reqStart + "-") : null, session, out, keepAlive);
         }
 
         if (reqStart >= totalLen) {
             String resp = "HTTP/1.1 416 Range Not Satisfiable\r\n"
                     + "Content-Range: bytes */" + totalLen + "\r\n"
-                    + "Connection: close\r\n\r\n";
+                    + "Content-Length: 0\r\n"
+                    + "Connection: " + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
             out.write(resp.getBytes(StandardCharsets.US_ASCII));
             out.flush();
-            return;
+            return keepAlive;
         }
 
         final long finalEnd = (reqEnd >= reqStart && reqEnd < totalLen) ? reqEnd : (totalLen - 1L);
         final long respLen = finalEnd - reqStart + 1L;
+        final boolean isOpenEnded = (reqEnd < 0);
 
-        // Send HTTP response headers immediately!
+        if (!mStandaloneMode && entry.loggedOpen.compareAndSet(false, true)) {
+            String host = safeHost(entry.urls.get(entry.preferredIdx.get() % entry.urls.size()));
+            ExtPrefs.logI("MT stream active: token=" + entry.token + " host=" + host
+                    + " len=" + (totalLen / 1024) + "KB range=" + reqStart + "-" + (isOpenEnded ? "" : String.valueOf(finalEnd))
+                    + " threads=" + threads + " chunk=" + (chunkSize / 1024) + "KB urls=" + entry.urls.size());
+        }
+
+        // Send HTTP headers immediately
         StringBuilder hdr = new StringBuilder(256);
         if (hasRange) {
             hdr.append("HTTP/1.1 206 Partial Content\r\n");
@@ -550,233 +1338,454 @@ public final class MultiThreadStreamProxy {
         hdr.append("Content-Type: ").append(entry.contentType).append("\r\n");
         hdr.append("Content-Length: ").append(respLen).append("\r\n");
         hdr.append("Accept-Ranges: bytes\r\n");
-        hdr.append("Connection: close\r\n\r\n");
+        hdr.append("Connection: ").append(keepAlive ? "keep-alive" : "close").append("\r\n\r\n");
         out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
 
-        // Write initial chunk if already fetched
-        if (initialChunk != null && initialChunk.length > 0) {
-            int toWrite = (int) Math.min(initialChunk.length, respLen);
-            out.write(initialChunk, 0, toWrite);
+        long t0 = System.nanoTime();
+        long sentBytes = 0L;
+
+        // Write initial probe bytes immediately if fetched
+        if (initialProbe != null && initialProbe.length > 0) {
+            int toWrite = (int) Math.min(initialProbe.length, respLen);
+            out.write(initialProbe, 0, toWrite);
             out.flush();
-            if (reqStart + toWrite > finalEnd) {
-                return;
+            cursor += toWrite;
+            sentBytes += toWrite;
+            if (cursor > finalEnd) {
+                return keepAlive;
             }
         }
 
-        // Bounded sliding window matching user-configured concurrency
-        final int windowSize = Math.max(threads, 2);
-        final ArrayDeque<Future<byte[]>> queue = new ArrayDeque<Future<byte[]>>(windowSize);
-        long scheduledPos = nextPos;
-        boolean firstScheduled = (initialChunk == null);
-
+        StreamPrefetcher prefetcher = getOrCreatePrefetcher(entry);
+        prefetcher.activeReaders.incrementAndGet();
+        boolean clientWriteFailed = false;
         try {
-            while (scheduledPos <= finalEnd || !queue.isEmpty()) {
-                if (session.cancelled.get()) {
-                    break;
+            // If cursor starts well inside an uncached chunk (>64KB into it), fetch just the
+            // remaining partial tail in parallel with the aligned chunks ahead so seeks waste 0 bytes!
+            long firstChunkIdx = cursor / prefetcher.chunkSize;
+            int firstOffsetInChunk = (int) (cursor % prefetcher.chunkSize);
+            if (firstOffsetInChunk > 65536 && !prefetcher.hasChunk(firstChunkIdx)) {
+                long tailEnd = Math.min(finalEnd, (firstChunkIdx + 1L) * prefetcher.chunkSize - 1L);
+                final ChunkSlot tailSlot = new ChunkSlot(-1L, cursor, tailEnd);
+                prefetcher.submitChunkWorker(tailSlot, headers, 0, false);
+                // Immediately warm the aligned window starting at firstChunkIdx + 1 in parallel!
+                if (tailEnd + 1L < totalLen) {
+                    prefetcher.ensureWindowAndGet(firstChunkIdx + 1L, totalLen, Math.max(2, threads - 1), headers);
                 }
-                // Fill window up to windowSize concurrent chunk downloads
-                while (scheduledPos <= finalEnd && queue.size() < windowSize) {
-                    int thisChunk = firstScheduled ? firstChunkSize : chunkSize;
-                    firstScheduled = false;
-                    final long cStart = scheduledPos;
-                    final long cEnd = Math.min(finalEnd, cStart + thisChunk - 1L);
-                    scheduledPos = cEnd + 1L;
-
-                    Future<byte[]> fut = mWorkerExecutor.submit(new Callable<byte[]>() {
-                        @Override
-                        public byte[] call() throws Exception {
-                            return fetchRangeBytes(entry, headers, cStart, cEnd, session);
-                        }
-                    });
-                    queue.addLast(fut);
+                byte[] tailData = prefetcher.awaitSlotWithHedge(tailSlot, headers, session);
+                try {
+                    out.write(tailData);
+                    out.flush();
+                } catch (IOException writeErr) {
+                    clientWriteFailed = true;
+                    tailSlot.cancel();
+                    throw writeErr;
                 }
+                cursor += tailData.length;
+                sentBytes += tailData.length;
+            }
 
-                // Wait for the head chunk in-order and flush directly to player
-                Future<byte[]> head = queue.pollFirst();
-                if (head == null) break;
-                byte[] chunkData = head.get();
-                if (session.cancelled.get()) break;
-                out.write(chunkData);
-                out.flush();
-            }
-        } catch (Throwable t) {
-            session.cancel();
-            for (Future<byte[]> f : queue) {
-                f.cancel(true);
-            }
-            if (t instanceof IOException) {
-                throw (IOException) t;
-            }
-            throw new IOException("Multi-thread stream interrupted: " + t.getMessage(), t);
-        }
-    }
+            // Stream aligned chunks from the shared sliding-window prefetcher
+            while (cursor <= finalEnd && !session.isCancelled()) {
+                long chunkIdx = cursor / prefetcher.chunkSize;
+                long chunkBase = chunkIdx * (long) prefetcher.chunkSize;
+                byte[] chunkData = prefetcher.readChunk(chunkIdx, totalLen, threads, headers, session);
 
-    private ChunkResult fetchFirstOrPassthrough(StreamEntry entry, Map<String, String> headers,
-                                                long start, long end, Session session) throws IOException {
-        String rangeVal = "bytes=" + start + "-" + end;
-        HttpURLConnection conn = openWithFailover(entry, headers, rangeVal, session);
-        int code = conn.getResponseCode();
-        String ct = conn.getContentType();
-        if (ct == null || ct.isEmpty()) ct = "video/mp4";
-
-        if (code == 200) {
-            long cl = conn.getContentLengthLong();
-            return new ChunkResult(conn, conn.getInputStream(), cl, ct);
-        }
-
-        try {
-            if (code != 206) {
-                throw new IOException("Unexpected status " + code + " for range " + rangeVal);
+                int off = (int) (cursor - chunkBase);
+                int avail = chunkData.length - off;
+                if (avail <= 0) {
+                    throw new IOException("Empty slice at offset " + cursor);
+                }
+                int toWrite = (int) Math.min(avail, finalEnd - cursor + 1L);
+                try {
+                    out.write(chunkData, off, toWrite);
+                    out.flush();
+                } catch (IOException writeErr) {
+                    clientWriteFailed = true;
+                    throw writeErr;
+                }
+                cursor += toWrite;
+                sentBytes += toWrite;
             }
-            long total = parseTotalLength(conn, code);
-            int expected = (int) (end - start + 1L);
-            if (total > 0 && end >= total) {
-                expected = (int) Math.max(0L, total - start);
+
+            if (!mStandaloneMode && sentBytes >= 2 * 1024 * 1024) {
+                long ms = Math.max(1L, (System.nanoTime() - t0) / 1000000L);
+                double mbps = (sentBytes / (1024.0 * 1024.0)) / (ms / 1000.0);
+                ExtPrefs.logI(String.format(Locale.US,
+                        "MT stream done: token=%s served=%.2fMB in %dms (%.2f MB/s, hedges=%d)",
+                        entry.token, sentBytes / (1024.0 * 1024.0), ms, mbps, prefetcher.hedgesTriggered.get()));
             }
-            byte[] data = readExactOrEof(conn.getInputStream(), expected, session);
-            return new ChunkResult(data, total, ct);
+            return keepAlive;
         } finally {
-            session.unregister(conn);
-            safeDisconnect(conn);
+            int rem = prefetcher.activeReaders.decrementAndGet();
+            if (clientWriteFailed && isOpenEnded && rem <= 0) {
+                // Player aborted an open-ended stream (seek/pause/exit): cancel in-flight workers promptly
+                prefetcher.cancelInFlight();
+            }
         }
     }
 
     private byte[] fetchRangeBytes(StreamEntry entry, Map<String, String> headers,
-                                   long start, long end, Session session) throws IOException {
+                                   long start, long end, ConnTracker tracker,
+                                   int attemptOffset, boolean forceFreshFirst) throws IOException {
         final int expected = (int) (end - start + 1L);
         final String rangeVal = "bytes=" + start + "-" + end;
         IOException lastErr = null;
         List<String> urls = entry.urls;
         int urlCount = urls.size();
+        int maxAttempts = Math.max(MAX_RETRIES_PER_CHUNK, Math.min(urlCount, 4));
+        int baseIdx = entry.preferredIdx.get();
 
-        for (int attempt = 0; attempt < MAX_RETRIES_PER_CHUNK; attempt++) {
-            if (session.cancelled.get()) {
-                throw new IOException("Session cancelled");
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            if (tracker != null && tracker.isCancelled()) {
+                throw new IOException("Chunk cancelled");
             }
-            String url = urls.get(attempt % urlCount);
-            HttpURLConnection conn = null;
+            int urlIdx = (baseIdx + attemptOffset + attempt) % urlCount;
+            String url = urls.get(urlIdx);
+            boolean forceFresh = (attempt == 0 && forceFreshFirst) || attempt > 0;
+            HttpResponse resp = null;
             try {
-                conn = openSingle(url, headers, rangeVal, session);
-                int code = conn.getResponseCode();
-                if (code == 206) {
-                    byte[] data = readExactOrEof(conn.getInputStream(), expected, session);
+                resp = openHttp11(url, headers, rangeVal, tracker, forceFresh);
+                if (resp.code == 206) {
+                    byte[] data = readExactOrEof(resp, expected, tracker);
                     if (data.length == expected) {
+                        resp.finishReusable();
+                        if (urlIdx != baseIdx && (attemptOffset > 0 || attempt > 0)) {
+                            entry.preferredIdx.compareAndSet(baseIdx, urlIdx);
+                        }
                         return data;
                     }
+                    resp.abort();
                     lastErr = new IOException("Short read " + data.length + "/" + expected);
                 } else {
-                    lastErr = new IOException("HTTP " + code + " for " + rangeVal);
+                    int code = resp.code;
+                    resp.abort();
+                    lastErr = new IOException("HTTP " + code + " for " + rangeVal + " on " + safeHost(url));
                 }
             } catch (IOException e) {
+                if (resp != null) resp.abort();
                 lastErr = e;
-            } finally {
-                if (conn != null) {
-                    session.unregister(conn);
-                    safeDisconnect(conn);
-                }
             }
         }
         throw lastErr != null ? lastErr : new IOException("Chunk fetch failed for " + rangeVal);
     }
 
-    private HttpURLConnection openWithFailover(StreamEntry entry, Map<String, String> headers,
-                                               String rangeHeader, Session session) throws IOException {
+    private HttpResponse openWithFailover(StreamEntry entry, Map<String, String> headers,
+                                          String rangeHeader, ConnTracker tracker,
+                                          int startOffset, boolean forceFresh) throws IOException {
         IOException lastErr = null;
-        for (String url : entry.urls) {
-            if (session.cancelled.get()) {
+        List<String> urls = entry.urls;
+        int n = urls.size();
+        int baseIdx = entry.preferredIdx.get();
+        for (int i = 0; i < n; i++) {
+            if (tracker != null && tracker.isCancelled()) {
                 throw new IOException("Session cancelled");
             }
-            HttpURLConnection conn = null;
+            int idx = (baseIdx + startOffset + i) % n;
+            String url = urls.get(idx);
+            HttpResponse resp = null;
             try {
-                conn = openSingle(url, headers, rangeHeader, session);
-                int code = conn.getResponseCode();
-                if (code == 200 || code == 206) {
-                    return conn;
+                resp = openHttp11(url, headers, rangeHeader, tracker, forceFresh || i > 0);
+                if (resp.code == 200 || resp.code == 206) {
+                    if (idx != baseIdx) {
+                        entry.preferredIdx.compareAndSet(baseIdx, idx);
+                    }
+                    return resp;
                 }
-                lastErr = new IOException("Upstream HTTP " + code);
-                session.unregister(conn);
-                safeDisconnect(conn);
-                conn = null;
+                lastErr = new IOException("Upstream HTTP " + resp.code + " on " + safeHost(url));
+                resp.abort();
             } catch (IOException e) {
+                if (resp != null) resp.abort();
                 lastErr = e;
-                if (conn != null) {
-                    session.unregister(conn);
-                    safeDisconnect(conn);
-                }
             }
         }
         throw lastErr != null ? lastErr : new IOException("All upstream URLs failed");
     }
 
-    private HttpURLConnection openSingle(String urlStr, Map<String, String> headers,
-                                         String rangeHeader, Session session) throws IOException {
+    private HttpResponse openHttp11(String urlStr, Map<String, String> headers,
+                                    String rangeHeader, ConnTracker tracker,
+                                    boolean forceFresh) throws IOException {
         String current = urlStr;
         for (int redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
-            if (session.cancelled.get()) {
+            if (tracker != null && tracker.isCancelled()) {
                 throw new IOException("Session cancelled");
             }
-            HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("Connection", "keep-alive");
-            conn.setRequestProperty("Accept-Encoding", "identity");
-            for (Map.Entry<String, String> h : headers.entrySet()) {
-                conn.setRequestProperty(h.getKey(), h.getValue());
-            }
-            if (rangeHeader != null && !rangeHeader.isEmpty()) {
-                conn.setRequestProperty("Range", rangeHeader);
-            }
-            session.register(conn);
-            int code = conn.getResponseCode();
+            HttpResponse resp = executeSingleHttp11(current, headers, rangeHeader, tracker, forceFresh);
+            int code = resp.code;
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                String loc = conn.getHeaderField("Location");
-                session.unregister(conn);
-                safeDisconnect(conn);
+                String loc = resp.header("location");
+                drainSmallAndFinish(resp);
                 if (loc == null || loc.isEmpty()) {
                     throw new IOException("Redirect without Location header");
                 }
                 current = new URL(new URL(current), loc).toString();
+                forceFresh = false; // Allow pooling on redirect destination too
                 continue;
             }
-            return conn;
+            return resp;
         }
         throw new IOException("Too many redirects");
     }
 
-    private static byte[] readExactOrEof(InputStream is, int expected, Session session) throws IOException {
+    private HttpResponse executeSingleHttp11(String urlStr, Map<String, String> headers,
+                                             String rangeHeader, ConnTracker tracker,
+                                             boolean forceFresh) throws IOException {
+        URI uri;
         try {
-            if (expected > 0 && expected <= 4 * 1024 * 1024) {
-                byte[] buf = new byte[expected];
-                int off = 0;
-                while (off < expected && !session.cancelled.get()) {
-                    int n = is.read(buf, off, expected - off);
-                    if (n < 0) break;
-                    off += n;
-                }
-                if (off == expected) {
-                    return buf;
-                }
-                byte[] trimmed = new byte[off];
-                System.arraycopy(buf, 0, trimmed, 0, off);
-                return trimmed;
-            }
-            ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(4096, expected));
-            byte[] tmp = new byte[16384];
-            int n;
-            while (!session.cancelled.get() && (n = is.read(tmp)) != -1) {
-                baos.write(tmp, 0, n);
-            }
-            return baos.toByteArray();
-        } finally {
-            try { is.close(); } catch (Throwable ignored) {}
+            uri = URI.create(urlStr);
+        } catch (Throwable t) {
+            throw new IOException("Invalid URL: " + urlStr, t);
         }
+        String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "http";
+        String host = uri.getHost();
+        if (host == null || host.isEmpty()) {
+            throw new IOException("URL missing host: " + urlStr);
+        }
+        int port = uri.getPort();
+        if (port <= 0) {
+            port = "https".equals(scheme) ? 443 : 80;
+        }
+        String rawPath = uri.getRawPath();
+        if (rawPath == null || rawPath.isEmpty()) rawPath = "/";
+        String rawQuery = uri.getRawQuery();
+        String target = (rawQuery != null && !rawQuery.isEmpty()) ? (rawPath + "?" + rawQuery) : rawPath;
+        boolean defaultPort = ("https".equals(scheme) && port == 443) || ("http".equals(scheme) && port == 80);
+        String hostHeader = defaultPort ? host : (host + ":" + port);
+
+        // Allow 1 transparent retry if a pooled idle keep-alive socket was closed remotely by the CDN
+        for (int tryIdx = 0; tryIdx < 2; tryIdx++) {
+            if (tracker != null && tracker.isCancelled()) {
+                throw new IOException("Session cancelled");
+            }
+            PooledConn conn = mHttpPool.borrow(scheme, host, port, forceFresh || tryIdx > 0);
+            if (tracker != null) tracker.register(conn);
+            try {
+                StringBuilder req = new StringBuilder(384);
+                req.append("GET ").append(target).append(" HTTP/1.1\r\n");
+                req.append("Host: ").append(hostHeader).append("\r\n");
+                req.append("Connection: keep-alive\r\n");
+                req.append("Accept-Encoding: identity\r\n");
+                for (Map.Entry<String, String> h : headers.entrySet()) {
+                    req.append(h.getKey()).append(": ").append(h.getValue()).append("\r\n");
+                }
+                if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                    req.append("Range: ").append(rangeHeader).append("\r\n");
+                }
+                req.append("\r\n");
+
+                conn.out.write(req.toString().getBytes(StandardCharsets.ISO_8859_1));
+                conn.out.flush();
+
+                // Read status line (skip 100 Continue if present)
+                String statusLine;
+                int code;
+                while (true) {
+                    statusLine = readLine(conn.in);
+                    if (statusLine == null || statusLine.isEmpty()) {
+                        throw new EOFException("EOF reading HTTP status line");
+                    }
+                    String[] sp = statusLine.split(" ");
+                    if (sp.length < 2) {
+                        throw new IOException("Malformed HTTP status: " + statusLine);
+                    }
+                    code = Integer.parseInt(sp[1]);
+                    if (code == 100) {
+                        String skip;
+                        while ((skip = readLine(conn.in)) != null && !skip.isEmpty()) {}
+                        continue;
+                    }
+                    break;
+                }
+
+                Map<String, String> respHeaders = new HashMap<String, String>();
+                String hline;
+                while ((hline = readLine(conn.in)) != null && !hline.isEmpty()) {
+                    int colon = hline.indexOf(':');
+                    if (colon > 0) {
+                        String k = hline.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                        String v = hline.substring(colon + 1).trim();
+                        respHeaders.put(k, v);
+                    }
+                }
+
+                long cl = -1L;
+                String clStr = respHeaders.get("content-length");
+                if (clStr != null && !clStr.isEmpty()) {
+                    try { cl = Long.parseLong(clStr); } catch (Throwable ignored) {}
+                }
+                String te = respHeaders.get("transfer-encoding");
+                boolean chunked = te != null && te.toLowerCase(Locale.ROOT).contains("chunked");
+                String connHdr = respHeaders.get("connection");
+                boolean serverClose = (connHdr != null && connHdr.toLowerCase(Locale.ROOT).contains("close"))
+                        || (statusLine.startsWith("HTTP/1.0") && (connHdr == null || !connHdr.toLowerCase(Locale.ROOT).contains("keep-alive")));
+
+                return new HttpResponse(code, respHeaders, cl, chunked, serverClose, conn, tracker);
+            } catch (IOException e) {
+                if (tracker != null) tracker.unregister(conn);
+                conn.close();
+                if (conn.fromPool && tryIdx == 0 && (tracker == null || !tracker.isCancelled())) {
+                    continue; // Stale pooled keep-alive socket -> silently retry on a fresh socket
+                }
+                throw e;
+            }
+        }
+        throw new IOException("Failed to execute HTTP/1.1 request");
     }
 
-    private static long parseTotalLength(HttpURLConnection conn, int code) {
-        if (code == 206) {
-            String cr = conn.getHeaderField("Content-Range");
+    private static void drainSmallAndFinish(HttpResponse resp) {
+        try {
+            if (!resp.serverClose && !resp.chunked && resp.contentLength >= 0 && resp.contentLength <= 65536) {
+                long rem = resp.contentLength;
+                byte[] skipBuf = new byte[4096];
+                while (rem > 0) {
+                    int n = resp.conn.in.read(skipBuf, 0, (int) Math.min(skipBuf.length, rem));
+                    if (n < 0) {
+                        resp.abort();
+                        return;
+                    }
+                    rem -= n;
+                }
+                resp.finishReusable();
+                return;
+            }
+        } catch (Throwable ignored) {}
+        resp.abort();
+    }
+
+    private static byte[] readExactOrEof(HttpResponse resp, int expected, ConnTracker tracker) throws IOException {
+        if (resp.chunked) {
+            return readChunkedBody(resp.conn.in, Math.max(4096, expected), tracker);
+        }
+        long target = resp.contentLength >= 0 ? Math.min(resp.contentLength, expected) : expected;
+        if (resp.contentLength >= 0 && resp.contentLength != expected) {
+            // Unexpected length -> still read exact contentLength so socket isn't misaligned, or abort
+            target = resp.contentLength;
+        }
+        if (target >= 0 && target <= 8 * 1024 * 1024) {
+            int len = (int) target;
+            byte[] buf = new byte[len];
+            int off = 0;
+            while (off < len && (tracker == null || !tracker.isCancelled())) {
+                int n = resp.conn.in.read(buf, off, len - off);
+                if (n < 0) break;
+                off += n;
+            }
+            if (off == len) return buf;
+            byte[] trimmed = new byte[off];
+            System.arraycopy(buf, 0, trimmed, 0, off);
+            return trimmed;
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(4096, expected));
+        byte[] tmp = new byte[32768];
+        int n;
+        while ((tracker == null || !tracker.isCancelled()) && (n = resp.conn.in.read(tmp)) != -1) {
+            baos.write(tmp, 0, n);
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] readResponseBodyBytes(HttpResponse resp, ConnTracker tracker) throws IOException {
+        if (resp.chunked) {
+            return readChunkedBody(resp.conn.in, 32768, tracker);
+        }
+        if (resp.contentLength >= 0 && resp.contentLength <= 8 * 1024 * 1024) {
+            int len = (int) resp.contentLength;
+            byte[] buf = new byte[len];
+            int off = 0;
+            while (off < len && (tracker == null || !tracker.isCancelled())) {
+                int n = resp.conn.in.read(buf, off, len - off);
+                if (n < 0) break;
+                off += n;
+            }
+            if (off == len) return buf;
+            byte[] trimmed = new byte[off];
+            System.arraycopy(buf, 0, trimmed, 0, off);
+            return trimmed;
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(32768);
+        byte[] tmp = new byte[32768];
+        int n;
+        while ((tracker == null || !tracker.isCancelled()) && (n = resp.conn.in.read(tmp)) != -1) {
+            baos.write(tmp, 0, n);
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] readChunkedBody(InputStream in, int initCap, ConnTracker tracker) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(initCap);
+        byte[] tmp = new byte[16384];
+        while (tracker == null || !tracker.isCancelled()) {
+            String sizeLine = readLine(in);
+            if (sizeLine == null) throw new EOFException("Unexpected EOF in chunked body");
+            int semi = sizeLine.indexOf(';');
+            String hex = (semi >= 0 ? sizeLine.substring(0, semi) : sizeLine).trim();
+            if (hex.isEmpty()) continue;
+            int chunkLen = Integer.parseInt(hex, 16);
+            if (chunkLen == 0) {
+                // Consume trailer headers until empty line
+                String tr;
+                while ((tr = readLine(in)) != null && !tr.isEmpty()) {}
+                break;
+            }
+            int rem = chunkLen;
+            while (rem > 0 && (tracker == null || !tracker.isCancelled())) {
+                int n = in.read(tmp, 0, Math.min(tmp.length, rem));
+                if (n < 0) throw new EOFException("Truncated chunked data");
+                baos.write(tmp, 0, n);
+                rem -= n;
+            }
+            readLine(in); // Trailing CRLF after chunk
+        }
+        return baos.toByteArray();
+    }
+
+    /** Copies upstream body to client OutputStream. Returns true iff upstream stream ended cleanly (reusable). */
+    private static boolean copyUpstreamBodyToClient(HttpResponse resp, OutputStream out, ConnTracker tracker) throws IOException {
+        byte[] buf = new byte[32768];
+        if (resp.chunked) {
+            while (tracker == null || !tracker.isCancelled()) {
+                String sizeLine = readLine(resp.conn.in);
+                if (sizeLine == null) return false;
+                int semi = sizeLine.indexOf(';');
+                String hex = (semi >= 0 ? sizeLine.substring(0, semi) : sizeLine).trim();
+                if (hex.isEmpty()) continue;
+                int chunkLen = Integer.parseInt(hex, 16);
+                if (chunkLen == 0) {
+                    String tr;
+                    while ((tr = readLine(resp.conn.in)) != null && !tr.isEmpty()) {}
+                    return true;
+                }
+                int rem = chunkLen;
+                while (rem > 0 && (tracker == null || !tracker.isCancelled())) {
+                    int n = resp.conn.in.read(buf, 0, Math.min(buf.length, rem));
+                    if (n < 0) return false;
+                    out.write(buf, 0, n);
+                    rem -= n;
+                }
+                readLine(resp.conn.in);
+            }
+            return false;
+        }
+        if (resp.contentLength >= 0) {
+            long rem = resp.contentLength;
+            while (rem > 0 && (tracker == null || !tracker.isCancelled())) {
+                int n = resp.conn.in.read(buf, 0, (int) Math.min(buf.length, rem));
+                if (n < 0) return false;
+                out.write(buf, 0, n);
+                rem -= n;
+            }
+            return rem == 0;
+        }
+        int n;
+        while ((tracker == null || !tracker.isCancelled()) && (n = resp.conn.in.read(buf)) != -1) {
+            out.write(buf, 0, n);
+        }
+        return false; // EOF-delimited -> not reusable
+    }
+
+    private static long parseTotalLength(HttpResponse resp) {
+        if (resp.code == 206) {
+            String cr = resp.header("content-range");
             if (cr != null) {
                 Matcher m = CONTENT_RANGE_PATTERN.matcher(cr);
                 if (m.find() && !"*".equals(m.group(3))) {
@@ -785,8 +1794,8 @@ public final class MultiThreadStreamProxy {
                     } catch (Throwable ignored) {}
                 }
             }
-        } else if (code == 200) {
-            return conn.getContentLengthLong();
+        } else if (resp.code == 200) {
+            return resp.contentLength;
         }
         return -1L;
     }
@@ -811,7 +1820,35 @@ public final class MultiThreadStreamProxy {
         if (!path.startsWith("/mt/")) return null;
         int restStart = 4;
         int slash = path.indexOf('/', restStart);
-        return slash > restStart ? path.substring(restStart, slash) : path.substring(restStart);
+        String seg = slash > restStart ? path.substring(restStart, slash) : path.substring(restStart);
+        int tilde = seg.indexOf('~');
+        return tilde > 0 ? seg.substring(0, tilde) : seg;
+    }
+
+    private static int extractRetryShift(String rawPath) {
+        if (rawPath == null) return 0;
+        int q = rawPath.indexOf('?');
+        String path = q >= 0 ? rawPath.substring(0, q) : rawPath;
+        if (!path.startsWith("/mt/")) return 0;
+        int restStart = 4;
+        int slash = path.indexOf('/', restStart);
+        String seg = slash > restStart ? path.substring(restStart, slash) : path.substring(restStart);
+        int tilde = seg.indexOf("~r");
+        if (tilde <= 0) return 0;
+        try {
+            return Integer.parseInt(seg.substring(tilde + 2));
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private static String safeHost(String url) {
+        try {
+            String h = URI.create(url).getHost();
+            return h != null ? h : "?";
+        } catch (Throwable t) {
+            return "?";
+        }
     }
 
     private static String readLine(InputStream in) throws IOException {
@@ -825,7 +1862,7 @@ public final class MultiThreadStreamProxy {
             if (baos.size() > 8192) break;
         }
         if (!gotAny) return null;
-        return new String(baos.toByteArray(), StandardCharsets.US_ASCII);
+        return new String(baos.toByteArray(), StandardCharsets.ISO_8859_1);
     }
 
     private static void sendError(OutputStream out, int code, String msg) {
@@ -834,14 +1871,6 @@ public final class MultiThreadStreamProxy {
             out.write(resp.getBytes(StandardCharsets.US_ASCII));
             out.flush();
         } catch (Throwable ignored) {}
-    }
-
-    private static void safeDisconnect(HttpURLConnection conn) {
-        if (conn != null) {
-            try {
-                conn.disconnect();
-            } catch (Throwable ignored) {}
-        }
     }
 
     private static final class NamedThreadFactory implements ThreadFactory {

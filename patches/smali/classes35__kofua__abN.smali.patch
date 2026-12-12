@@ -1,0 +1,18 @@
+--- a/classes35/kofua/abN.smali
++++ b/classes35/kofua/abN.smali
+@@ -1276,6 +1276,15 @@
+ .method public static final BN(Ljava/lang/String;Ljava/lang/Boolean;Ljava/lang/Boolean;)Ljava/lang/Boolean;
+     .registers 5
+ 
++    invoke-static {p0}, Lapp/revanced/bilibili/ext/MultiThreadStreamHook;->overrideAbBoolean(Ljava/lang/String;)Ljava/lang/Boolean;
++
++    move-result-object v0
++
++    if-eqz v0, :cond_ext_ab_cont
++
++    return-object v0
++
++    :cond_ext_ab_cont
+     .line 1
+     sget-object p1, Lkofua/abN;->BN:Ljava/util/List;
+ 

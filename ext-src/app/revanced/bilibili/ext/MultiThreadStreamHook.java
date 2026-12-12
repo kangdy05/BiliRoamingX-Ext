@@ -12,13 +12,29 @@ import java.util.List;
 import kofua.VLC;
 
 /**
- * Hooks PlayViewUniteReply and legacy PlayViewReply to rewrite video stream URLs
- * through the local MultiThreadStreamProxy (streaming only, download == 0).
+ * Hooks PlayViewUniteReply, legacy PlayViewReply, and AB-test P2P download flags
+ * so video streams route reliably through the local MultiThreadStreamProxy
+ * (streaming only, download == 0) without being hijacked by ijkp2p / P2PV3 CDN racing.
  */
 public final class MultiThreadStreamHook {
     private static final int HIGH_BITRATE_AUDIO_THRESHOLD = 500000;
 
     private MultiThreadStreamHook() {}
+
+    /**
+     * Hooked into kofua.abN.BN(String, Boolean, Boolean).
+     * When multi-threaded streaming is enabled, disables ijkplayer VOD P2P download
+     * (P2PV3DownloadPolicy) which otherwise races backup_url0 against 127.0.0.1 and
+     * switches away to single-threaded direct CDN, or chops streams into tiny subsegments.
+     */
+    public static Boolean overrideAbBoolean(String key) {
+        if (key == null) return null;
+        if (("ijkplayer.p2p_download".equals(key) || "ijkplayer.story_p2p_download".equals(key))
+                && ExtPrefs.isMtStreamEnabled()) {
+            return Boolean.FALSE;
+        }
+        return null;
+    }
 
     public static void onPlayViewUnite(PlayViewUniteReply reply, int download) {
         if (reply == null || download > 0) return;
@@ -46,14 +62,7 @@ public final class MultiThreadStreamHook {
                                 if (!proxyUrl.equals(base)) {
                                     dv.setBaseUrl(proxyUrl);
                                     dv.clearBackupUrl();
-                                    List<String> fallback = new ArrayList<String>();
-                                    fallback.add(base);
-                                    for (String b : backups) {
-                                        if (b != null && !b.isEmpty() && !b.equals(base)) {
-                                            fallback.add(b);
-                                        }
-                                    }
-                                    dv.addAllBackupUrl(fallback);
+                                    dv.addAllBackupUrl(buildBackupList(proxy, proxyUrl, base, backups));
                                     rewritten++;
                                 }
                             }
@@ -71,10 +80,7 @@ public final class MultiThreadStreamHook {
                                     if (!proxyUrl.equals(url)) {
                                         seg.setUrl(proxyUrl);
                                         seg.clearBackupUrl();
-                                        List<String> fallback = new ArrayList<String>();
-                                        fallback.add(url);
-                                        fallback.addAll(backups);
-                                        seg.addAllBackupUrl(fallback);
+                                        seg.addAllBackupUrl(buildBackupList(proxy, proxyUrl, url, backups));
                                         rewritten++;
                                     }
                                 }
@@ -95,10 +101,7 @@ public final class MultiThreadStreamHook {
                         if (!proxyUrl.equals(base)) {
                             audio.setBaseUrl(proxyUrl);
                             audio.clearBackupUrl();
-                            List<String> fallback = new ArrayList<String>();
-                            fallback.add(base);
-                            fallback.addAll(backups);
-                            audio.addAllBackupUrl(fallback);
+                            audio.addAllBackupUrl(buildBackupList(proxy, proxyUrl, base, backups));
                             rewritten++;
                         }
                     }
@@ -136,10 +139,7 @@ public final class MultiThreadStreamHook {
                             if (!proxyUrl.equals(base)) {
                                 dv.setBaseUrl(proxyUrl);
                                 dv.clearBackupUrl();
-                                List<String> fallback = new ArrayList<String>();
-                                fallback.add(base);
-                                fallback.addAll(backups);
-                                dv.addAllBackupUrl(fallback);
+                                dv.addAllBackupUrl(buildBackupList(proxy, proxyUrl, base, backups));
                                 rewritten++;
                             }
                         }
@@ -156,10 +156,7 @@ public final class MultiThreadStreamHook {
                                     if (!proxyUrl.equals(url)) {
                                         seg.setUrl(proxyUrl);
                                         seg.clearBackupUrl();
-                                        List<String> fallback = new ArrayList<String>();
-                                        fallback.add(url);
-                                        fallback.addAll(backups);
-                                        seg.addAllBackupUrl(fallback);
+                                        seg.addAllBackupUrl(buildBackupList(proxy, proxyUrl, url, backups));
                                         rewritten++;
                                     }
                                 }
@@ -174,6 +171,33 @@ public final class MultiThreadStreamHook {
         } catch (Throwable t) {
             ExtPrefs.logE("onPlayViewUgc proxy hook error", t);
         }
+    }
+
+    /**
+     * backup_url0 stays on the multi-threaded proxy with ~r1 (rotates upstream CDN),
+     * while backup_url1 keeps the best direct CDN URL purely as a disaster fallback.
+     */
+    private static List<String> buildBackupList(MultiThreadStreamProxy proxy, String proxyUrl,
+                                                String origBase, List<String> origBackups) {
+        List<String> fallback = new ArrayList<String>();
+        String retryProxy = proxy.makeRetryVariant(proxyUrl, 1);
+        if (retryProxy != null && !retryProxy.isEmpty()) {
+            fallback.add(retryProxy);
+        }
+        // Pick a non-PCDN direct URL as ultimate fallback if available
+        String directFallback = origBase;
+        if (MultiThreadStreamProxy.isPcdnUrl(origBase) && origBackups != null) {
+            for (String b : origBackups) {
+                if (b != null && !b.isEmpty() && !MultiThreadStreamProxy.isPcdnUrl(b)) {
+                    directFallback = b;
+                    break;
+                }
+            }
+        }
+        if (directFallback != null && !directFallback.isEmpty()) {
+            fallback.add(directFallback);
+        }
+        return fallback;
     }
 
     private static List<String> copyList(List<String> src) {
