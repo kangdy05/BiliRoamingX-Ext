@@ -178,6 +178,56 @@ public class ProxySelfTest {
             c.disconnect();
             Thread.sleep(200);
             System.out.println("[PASS] Test 7: Abrupt disconnect handled cleanly");
+
+            // Test 8: All upstream URLs fail -> proxy returns clean HTTP 502 instead of silent EOF (-118)
+            String allFail = proxy.registerAndRewrite("http://127.0.0.1:" + upPort + "/fail403/x.m4s", Collections.<String>emptyList());
+            HttpURLConnection failConn = (HttpURLConnection) new URL(allFail).openConnection();
+            failConn.setRequestProperty("Range", "bytes=0-");
+            int failCode = failConn.getResponseCode();
+            failConn.disconnect();
+            if (failCode != 502) {
+                throw new AssertionError("Expected HTTP 502 on all-fail upstream, got " + failCode);
+            }
+            System.out.println("[PASS] Test 8: All-fail upstream returns clean HTTP 502");
+
+            // Test 9: Absolute-form request URI works (e.g., GET http://127.0.0.1:port/mt/... HTTP/1.1)
+            Socket absSock = new Socket("127.0.0.1", proxy.getPort());
+            absSock.setSoTimeout(5000);
+            OutputStream absOut = absSock.getOutputStream();
+            absOut.write(("GET " + rewritten + " HTTP/1.1\r\nHost: 127.0.0.1:" + proxy.getPort()
+                    + "\r\nRange: bytes=0-511\r\nConnection: close\r\n\r\n").getBytes("US-ASCII"));
+            absOut.flush();
+            BufferedInputStream absIn = new BufferedInputStream(absSock.getInputStream());
+            String absStatus = readLine(absIn);
+            absSock.close();
+            if (absStatus == null || !absStatus.contains("206")) {
+                throw new AssertionError("Expected 206 on absolute-form URI, got: " + absStatus);
+            }
+            System.out.println("[PASS] Test 9: Absolute-form HTTP request URI supported");
+
+            // Test 10: Bilibili UPOS platform-specific Referer policy + 403 auto-heal
+            // 10a: /android-noref/ returns 403 (x-error=5) if ANY Referer is sent (matches platform=android UPOS!)
+            String androidUrl = "http://127.0.0.1:" + upPort + "/android-noref/v.m4s?platform=android&deadline=123";
+            String androidProxy = proxy.registerAndRewrite(androidUrl, Collections.<String>emptyList());
+            byte[] aGot = fetch(androidProxy, "bytes=0-1023", 206);
+            if (aGot.length != 1024 || !sha256(aGot, 0, 1024).equals(sha256(payload, 0, 1024))) {
+                throw new AssertionError("Android no-referer stream mismatch!");
+            }
+            // 10b: /web-needref/ returns 403 if Referer is missing (matches platform=pc UPOS!)
+            String pcUrl = "http://127.0.0.1:" + upPort + "/web-needref/v.m4s?platform=pc&deadline=123";
+            String pcProxy = proxy.registerAndRewrite(pcUrl, Collections.<String>emptyList());
+            byte[] pGot = fetch(pcProxy, "bytes=0-1023", 206);
+            if (pGot.length != 1024 || !sha256(pGot, 0, 1024).equals(sha256(payload, 0, 1024))) {
+                throw new AssertionError("Web platform=pc Referer stream mismatch!");
+            }
+            // 10c: /web-needref/ WITHOUT platform=pc -> 403 auto-heals by adding Referer & caching mode
+            String autoRefUrl = "http://127.0.0.1:" + upPort + "/web-needref/v2.m4s?deadline=123";
+            String autoRefProxy = proxy.registerAndRewrite(autoRefUrl, Collections.<String>emptyList());
+            byte[] hGot = fetch(autoRefProxy, "bytes=0-1023", 206);
+            if (hGot.length != 1024 || !sha256(hGot, 0, 1024).equals(sha256(payload, 0, 1024))) {
+                throw new AssertionError("403 Referer auto-heal mismatch!");
+            }
+            System.out.println("[PASS] Test 10: UPOS platform=android (no Referer) + platform=pc (web Referer) + 403 Referer auto-heal");
         } finally {
             proxy.shutdown();
             upstream.close();
@@ -197,9 +247,12 @@ public class ProxySelfTest {
             throw new AssertionError("Must NOT strip signed bw!");
         }
         String pcdn = "https://xy222x73x154x234xy.mcdn.bilivideo.cn:8082/v.m4s?bw=648393&uparams=os";
+        String bcache = "https://cn-jsyz-ct-01-22.bilivideo.com/upgcxcode/11/22/33.m4s?bw=196461&uparams=os";
+        String ppio = "http://upos-sz-302ppio.bilivideo.com/upgcxcode/11/22/33.m4s?bw=196461&uparams=os";
         String upos = "https://upos-sz-mirrorali.bilivideo.com/v.m4s?bw=648393&uparams=os";
-        if (!MultiThreadStreamProxy.isPcdnUrl(pcdn) || MultiThreadStreamProxy.isPcdnUrl(upos)) {
-            throw new AssertionError("PCDN classification failed!");
+        if (!MultiThreadStreamProxy.isPcdnUrl(pcdn) || !MultiThreadStreamProxy.isPcdnUrl(bcache)
+                || !MultiThreadStreamProxy.isPcdnUrl(ppio) || MultiThreadStreamProxy.isPcdnUrl(upos)) {
+            throw new AssertionError("PCDN/BCache/302ppio classification failed!");
         }
         List<String> cands = MultiThreadStreamProxy.buildCandidateUrls(pcdn, Collections.singletonList(upos), 0, false);
         if (!cands.get(0).startsWith("https://upos-sz-mirrorali.bilivideo.com/") || cands.get(0).contains("bw=")) {
@@ -208,7 +261,15 @@ public class ProxySelfTest {
         if (!cands.get(cands.size() - 1).equals(pcdn)) {
             throw new AssertionError("Expected PCDN last as fallback, got: " + cands);
         }
-        System.out.println("[PASS] Test 0: URL optimization (unsigned bw= strip, signed bw= preserve, PCDN deprioritization)");
+        // When all returned URLs are BCache/PCDN with /upgcxcode/, safe UPOS mirrors should be prepended!
+        List<String> bcacheCands = MultiThreadStreamProxy.buildCandidateUrls(bcache, Collections.<String>emptyList(), 0, false);
+        if (!bcacheCands.get(0).startsWith("https://upos-sz-mirrorali.bilivideo.com/upgcxcode/") || bcacheCands.get(0).contains("bw=")) {
+            throw new AssertionError("Expected UPOS mirror fallback ahead of BCache, got: " + bcacheCands);
+        }
+        if (!bcacheCands.get(bcacheCands.size() - 1).equals(bcache)) {
+            throw new AssertionError("Expected original BCache kept as fallback, got: " + bcacheCands);
+        }
+        System.out.println("[PASS] Test 0: URL optimization (unsigned bw= strip, signed bw= preserve, PCDN/BCache deprioritization, UPOS fallback)");
     }
 
     private static byte[] fetch(String url, String range, int expectCode) throws Exception {
@@ -240,18 +301,33 @@ public class ProxySelfTest {
             counter.incrementAndGet();
             String path = req.split(" ")[1];
             String range = null;
+            String referer = null;
             boolean clientClose = false;
             String line;
             while ((line = readLine(bis)) != null && !line.isEmpty()) {
                 String lower = line.toLowerCase(Locale.ROOT);
                 if (lower.startsWith("range:")) {
                     range = line.substring(6).trim();
+                } else if (lower.startsWith("referer:")) {
+                    referer = line.substring(8).trim();
                 } else if (lower.startsWith("connection:") && lower.contains("close")) {
                     clientClose = true;
                 }
             }
 
             if (path.startsWith("/fail403")) {
+                out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".getBytes("US-ASCII"));
+                out.flush();
+                if (clientClose) return;
+                continue;
+            }
+            if (path.startsWith("/android-noref/") && referer != null && !referer.isEmpty()) {
+                out.write("HTTP/1.1 403 Forbidden\r\nX-Error: 5\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".getBytes("US-ASCII"));
+                out.flush();
+                if (clientClose) return;
+                continue;
+            }
+            if (path.startsWith("/web-needref/") && (referer == null || !referer.contains("bilibili.com"))) {
                 out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".getBytes("US-ASCII"));
                 out.flush();
                 if (clientClose) return;

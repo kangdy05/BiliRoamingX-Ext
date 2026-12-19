@@ -8,11 +8,14 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -34,9 +37,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * Localhost HTTP/1.1 multi-threaded streaming proxy for Bilibili video playback.
@@ -62,22 +69,32 @@ public final class MultiThreadStreamProxy {
     private static final long PREFETCHER_IDLE_EVICT_MS = 20000L;
     private static final int TINY_PROBE_LIMIT = 32 * 1024;
     private static final int INITIAL_PROBE_CHUNK = 128 * 1024;
-    private static final int MAX_PREFETCH_BYTES_PER_STREAM = 10 * 1024 * 1024;
+    private static final int MAX_PREFETCH_BYTES_PER_STREAM = 12 * 1024 * 1024;
     private static final int CONNECT_TIMEOUT_MS = 4500;
     private static final int READ_TIMEOUT_MS = 8000;
-    private static final long HEDGE_WAIT_MS = 2200L;
+    private static final long HEDGE_WAIT_MS = 1200L;
     private static final long CHUNK_TOTAL_WAIT_MS = 18000L;
     private static final int MAX_REDIRECTS = 5;
     private static final int MAX_RETRIES_PER_CHUNK = 3;
     private static final int MAX_IDLE_PER_HOST = 24;
     private static final int MAX_IDLE_TOTAL = 64;
     private static final long IDLE_CONN_TTL_MS = 40000L;
+    private static final long REDIRECT_CACHE_TTL_MS = 120000L;
+    private static final int MAX_REDIRECT_CACHE = 256;
+    private static final long HOST_COOLDOWN_MS = 15000L;
+    private static final int MAX_PERMISSIVE_TLS_HOSTS = 128;
+    private static final String[] FALLBACK_UPOS_HOSTS = new String[]{
+            "upos-sz-mirrorali.bilivideo.com",
+            "upos-sz-mirrorcos.bilivideo.com",
+            "upos-sz-mirrorcoso1.bilivideo.com"
+    };
 
     private static final Pattern RANGE_PATTERN = Pattern.compile("bytes=(\\d*)-(\\d*)");
     private static final Pattern CONTENT_RANGE_PATTERN = Pattern.compile("bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)");
     private static final Pattern IPV4_PATTERN = Pattern.compile("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$");
 
     private static volatile MultiThreadStreamProxy sInstance;
+    private static volatile SSLSocketFactory sPermissiveSslFactory;
 
     private final int mPort;
     private final ServerSocket mServerSocket;
@@ -89,18 +106,79 @@ public final class MultiThreadStreamProxy {
     private final ThreadPoolExecutor mAcceptExecutor;
     private final ThreadPoolExecutor mWorkerExecutor;
     private final Http11Pool mHttpPool = new Http11Pool();
+    private final ConcurrentHashMap<String, CachedRedirect> mRedirectCache = new ConcurrentHashMap<String, CachedRedirect>();
+    private final ConcurrentHashMap<String, HostStats> mHostStats = new ConcurrentHashMap<String, HostStats>();
+    private final Set<String> mPermissiveTlsHosts = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
     private volatile int mDefaultThreads = 6;
     private volatile int mDefaultChunkBytes = 512 * 1024;
     private volatile boolean mStandaloneMode = false;
 
+    private static final class CachedRedirect {
+        final String targetUrl;
+        final long expiresAtMs;
+
+        CachedRedirect(String targetUrl, long expiresAtMs) {
+            this.targetUrl = targetUrl;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    private static final class HostStats {
+        final AtomicInteger consecutiveFails = new AtomicInteger(0);
+        volatile long cooldownUntilMs = 0L;
+        volatile double ewmaBps = -1.0;
+
+        void recordSuccess(long bytes, long elapsedMs) {
+            consecutiveFails.set(0);
+            cooldownUntilMs = 0L;
+            if (bytes >= 65536L && elapsedMs > 0L) {
+                double bps = (bytes * 1000.0) / elapsedMs;
+                double prev = ewmaBps;
+                ewmaBps = (prev < 0.0) ? bps : (0.7 * prev + 0.3 * bps);
+            }
+        }
+
+        void recordFailure() {
+            if (consecutiveFails.incrementAndGet() >= 2) {
+                cooldownUntilMs = System.currentTimeMillis() + HOST_COOLDOWN_MS;
+            }
+        }
+
+        boolean isCooledDown(long now) {
+            return now < cooldownUntilMs;
+        }
+    }
+
+    private static final class UrlParts {
+        final String scheme;
+        final String host;
+        final int port;
+        final String target;
+        final String hostHeader;
+
+        UrlParts(String scheme, String host, int port, String target, String hostHeader) {
+            this.scheme = scheme;
+            this.host = host;
+            this.port = port;
+            this.target = target;
+            this.hostHeader = hostHeader;
+        }
+    }
+
     public static final class StreamEntry {
+        static final int REF_AUTO = 0;
+        static final int REF_NONE = 1;
+        static final int REF_BILI = 2;
+
         public final String token;
         public final List<String> urls;
         public volatile long contentLength = -1L;
         public volatile String contentType = "video/mp4";
         public volatile boolean rangeUnsupported = false;
+        volatile int refererMode = REF_AUTO;
         final AtomicInteger preferredIdx = new AtomicInteger(0);
+        final AtomicBoolean loggedReq = new AtomicBoolean(false);
         final AtomicBoolean loggedOpen = new AtomicBoolean(false);
         volatile StreamPrefetcher prefetcher;
 
@@ -116,15 +194,32 @@ public final class MultiThreadStreamProxy {
             preferredIdx.compareAndSet(cur, (cur + shift) % n);
         }
 
-        /** Returns an index offset pointing to a different non-PCDN host if available, else 1. */
-        int nextDistinctHostOffset() {
+        /** Returns an index offset pointing to a healthy, distinct non-PCDN host if available, else 1. */
+        int nextDistinctHostOffset(ConcurrentHashMap<String, HostStats> hostStats) {
             int n = urls.size();
             if (n <= 1) return 0;
             int cur = preferredIdx.get() % n;
             String curHost = safeHost(urls.get(cur));
+            long now = System.currentTimeMillis();
+            int bestOff = -1;
+            double bestScore = -2.0;
             for (int off = 1; off < n; off++) {
                 String cand = urls.get((cur + off) % n);
-                if (!isPcdnUrl(cand) && !curHost.equalsIgnoreCase(safeHost(cand))) {
+                String candHost = safeHost(cand);
+                if (isPcdnUrl(cand) || curHost.equalsIgnoreCase(candHost)) continue;
+                HostStats st = hostStats != null ? hostStats.get(candHost.toLowerCase(Locale.ROOT)) : null;
+                if (st != null && st.isCooledDown(now)) continue;
+                // Prefer untested hosts (score=1e9) or fastest measured host
+                double score = (st == null || st.ewmaBps < 0.0) ? 1e9 : st.ewmaBps;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestOff = off;
+                }
+            }
+            if (bestOff > 0) return bestOff;
+            for (int off = 1; off < n; off++) {
+                String cand = urls.get((cur + off) % n);
+                if (!curHost.equalsIgnoreCase(safeHost(cand))) {
                     return off;
                 }
             }
@@ -247,7 +342,27 @@ public final class MultiThreadStreamProxy {
         }
 
         private PooledConn createFresh(String key, String scheme, String host, int port) throws IOException {
-            Socket raw = new Socket();
+            String hostLower = host.toLowerCase(Locale.ROOT);
+            boolean usePermissive = "https".equals(scheme) && mPermissiveTlsHosts.contains(hostLower);
+            try {
+                return openRawOrTls(key, scheme, host, port, usePermissive);
+            } catch (SSLException sslErr) {
+                if ("https".equals(scheme) && !usePermissive) {
+                    if (mPermissiveTlsHosts.size() >= MAX_PERMISSIVE_TLS_HOSTS) {
+                        mPermissiveTlsHosts.clear();
+                    }
+                    if (mPermissiveTlsHosts.add(hostLower) && !mStandaloneMode) {
+                        ExtPrefs.logI("MT TLS strict verify failed for " + host + " (" + sslErr.getClass().getSimpleName()
+                                + ": " + sslErr.getMessage() + "), retrying permissive TLS");
+                    }
+                    return openRawOrTls(key, scheme, host, port, true);
+                }
+                throw sslErr;
+            }
+        }
+
+        private PooledConn openRawOrTls(String key, String scheme, String host, int port, boolean permissiveTls) throws IOException {
+            Socket raw = new Socket(Proxy.NO_PROXY);
             try {
                 raw.setTcpNoDelay(true);
                 try { raw.setReceiveBufferSize(256 * 1024); } catch (Throwable ignored) {}
@@ -255,16 +370,20 @@ public final class MultiThreadStreamProxy {
                 raw.setSoTimeout(READ_TIMEOUT_MS);
 
                 if ("https".equals(scheme)) {
-                    SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                    SSLSocketFactory factory = permissiveTls
+                            ? getPermissiveSslSocketFactory()
+                            : (SSLSocketFactory) SSLSocketFactory.getDefault();
                     // Passing host enables TLS SNI while keeping pure HTTP/1.1 (no h2 ALPN multiplexing!)
                     SSLSocket ssl = (SSLSocket) factory.createSocket(raw, host, port, true);
                     ssl.setUseClientMode(true);
                     ssl.setSoTimeout(READ_TIMEOUT_MS);
-                    try {
-                        SSLParameters params = ssl.getSSLParameters();
-                        params.setEndpointIdentificationAlgorithm("HTTPS");
-                        ssl.setSSLParameters(params);
-                    } catch (Throwable ignored) {}
+                    if (!permissiveTls) {
+                        try {
+                            SSLParameters params = ssl.getSSLParameters();
+                            params.setEndpointIdentificationAlgorithm("HTTPS");
+                            ssl.setSSLParameters(params);
+                        } catch (Throwable ignored) {}
+                    }
                     ssl.startHandshake();
                     return new PooledConn(key, ssl);
                 }
@@ -660,7 +779,7 @@ public final class MultiThreadStreamProxy {
                 }
                 if (shouldLaunchHedge) {
                     hedgesTriggered.incrementAndGet();
-                    int hedgeOff = entry.nextDistinctHostOffset();
+                    int hedgeOff = entry.nextDistinctHostOffset(mHostStats);
                     submitChunkWorker(slot, headers, hedgeOff, true);
                 }
             }
@@ -890,10 +1009,14 @@ public final class MultiThreadStreamProxy {
                 cdnOrig.add(u);
             }
         }
-        // Order: preserve CDN priority (with unsigned bw= stripped first), then original unmodified CDNs, then PCDN fallbacks
+        // Order: preserve non-PCDN CDN priority (with unsigned bw= stripped first),
+        // then original unmodified CDNs, then safe /upgcxcode/ UPOS mirror fallbacks, then PCDN/BCache fallbacks
         List<String> ordered = new ArrayList<String>();
         Set<String> seen = new HashSet<String>();
+        Set<String> cdnHosts = new HashSet<String>();
         for (String u : cdnOrig) {
+            String h = safeHost(u).toLowerCase(Locale.ROOT);
+            if (!"?".equals(h)) cdnHosts.add(h);
             String fast = stripThrottleBw(u);
             if (seen.add(fast)) {
                 ordered.add(fast);
@@ -904,12 +1027,72 @@ public final class MultiThreadStreamProxy {
                 ordered.add(u);
             }
         }
+        // Synthesize safe UPOS mirror fallbacks for /upgcxcode/ Bilibili media URLs when:
+        // - all returned URLs are PCDN/BCache (cdnOrig empty -> UPOS mirrors go FIRST!), or
+        // - fewer than 2 distinct non-PCDN hosts exist (or Ali mirror missing as provider diversity)
+        if (!standalone) {
+            String mirrorTemplate = null;
+            for (String u : cdnOrig) {
+                if (isUpgcxcodeBiliUrl(u)) {
+                    mirrorTemplate = u;
+                    break;
+                }
+            }
+            if (mirrorTemplate == null) {
+                for (String u : pcdnOrig) {
+                    if (isUpgcxcodeBiliUrl(u)) {
+                        mirrorTemplate = u;
+                        break;
+                    }
+                }
+            }
+            if (mirrorTemplate != null) {
+                boolean needAllMirrors = cdnHosts.size() < 2;
+                for (String mirrorHost : FALLBACK_UPOS_HOSTS) {
+                    if (!needAllMirrors && !mirrorHost.contains("mirrorali")) {
+                        continue;
+                    }
+                    if (cdnHosts.contains(mirrorHost)) continue;
+                    String swapped = swapHostPreservingScheme(mirrorTemplate, mirrorHost);
+                    if (swapped != null) {
+                        String fastSwapped = stripThrottleBw(swapped);
+                        if (seen.add(fastSwapped)) {
+                            ordered.add(fastSwapped);
+                        }
+                    }
+                }
+            }
+        }
         for (String u : pcdnOrig) {
             if (seen.add(u)) {
                 ordered.add(u);
             }
         }
         return ordered;
+    }
+
+    private static boolean isUpgcxcodeBiliUrl(String url) {
+        if (url == null) return false;
+        String lower = url.toLowerCase(Locale.ROOT);
+        if (!lower.contains("/upgcxcode/")) return false;
+        String host = safeHost(url).toLowerCase(Locale.ROOT);
+        return host.endsWith(".bilivideo.com")
+                || host.endsWith(".bilivideo.cn")
+                || host.endsWith(".szbdyd.com")
+                || host.contains("mountaintoys.cn");
+    }
+
+    private static String swapHostPreservingScheme(String url, String newHost) {
+        if (url == null || newHost == null || newHost.isEmpty()) return null;
+        int schemeEnd = url.indexOf("://");
+        if (schemeEnd < 0) return null;
+        int pathStart = url.indexOf('/', schemeEnd + 3);
+        if (pathStart < 0) return null;
+        String scheme = url.substring(0, schemeEnd).toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            scheme = "https";
+        }
+        return scheme + "://" + newHost + url.substring(pathStart);
     }
 
     private static void addIfValid(List<String> dst, String u, int selfPort, boolean standalone) {
@@ -927,13 +1110,17 @@ public final class MultiThreadStreamProxy {
         if (lower.contains(".mcdn.bilivideo") || lower.contains("szbdyd.com") || lower.contains("edge.mountaintoys.cn")) {
             return true;
         }
-        try {
-            URI uri = URI.create(url);
-            String host = uri.getHost();
-            if (host != null && IPV4_PATTERN.matcher(host).matches() && !"127.0.0.1".equals(host)) {
-                return true;
-            }
-        } catch (Throwable ignored) {}
+        String host = safeHost(url).toLowerCase(Locale.ROOT);
+        if (host.startsWith("cn-") && host.contains(".bilivideo.")) {
+            return true; // Regional BCache node (matches BiliRoamingX ^https?://cn-.*\.bilivideo)
+        }
+        if ((host.contains("302ppio") || host.contains("302bcache") || host.contains("302mcdn"))
+                && host.contains(".bilivideo.")) {
+            return true; // 302 PCDN/BCache redirector -> keep as fallback behind direct UPOS mirrors
+        }
+        if (IPV4_PATTERN.matcher(host).matches() && !"127.0.0.1".equals(host)) {
+            return true;
+        }
         return false;
     }
 
@@ -1107,6 +1294,9 @@ public final class MultiThreadStreamProxy {
                 int retryShift = extractRetryShift(rawPath);
                 StreamEntry entry = token != null ? mEntries.get(token) : null;
                 if (entry == null) {
+                    if (!mStandaloneMode) {
+                        ExtPrefs.logI("MT 404 unknown token: rawPath=" + (rawPath.length() > 80 ? rawPath.substring(0, 80) : rawPath));
+                    }
                     sendError(out, 404, "Not Found");
                     break;
                 }
@@ -1115,10 +1305,21 @@ public final class MultiThreadStreamProxy {
                 }
 
                 Map<String, String> upstreamHeaders = buildUpstreamHeaders(reqHeaders);
+                String rangeHeader = reqHeaders.get("range");
+                if (!mStandaloneMode && entry.loggedReq.compareAndSet(false, true)) {
+                    ExtPrefs.logI("MT req: token=" + token
+                            + (retryShift > 0 ? ("~r" + retryShift) : "")
+                            + " " + method + " range=" + (rangeHeader != null ? rangeHeader : "none")
+                            + " ua=" + upstreamHeaders.get("User-Agent")
+                            + " ref=" + (upstreamHeaders.containsKey("Referer") ? upstreamHeaders.get("Referer") : "none")
+                            + " hosts=" + summarizeHosts(entry.urls));
+                }
+
                 ClientSession session = new ClientSession();
+                boolean[] headersSent = new boolean[]{false};
                 try {
                     if ("HEAD".equals(method)) {
-                        boolean ok = handleHead(entry, upstreamHeaders, session, out, keepAlive);
+                        boolean ok = handleHead(entry, upstreamHeaders, session, out, keepAlive, headersSent);
                         if (!ok || !keepAlive) break;
                         continue;
                     }
@@ -1127,7 +1328,6 @@ public final class MultiThreadStreamProxy {
                         break;
                     }
 
-                    String rangeHeader = reqHeaders.get("range");
                     boolean hasRange = false;
                     long reqStart = 0L;
                     long reqEnd = -1L;
@@ -1144,7 +1344,7 @@ public final class MultiThreadStreamProxy {
                                     reqEnd = Long.parseLong(sEnd);
                                 }
                             } else if (!sEnd.isEmpty()) {
-                                boolean ok = handleSinglePassThrough(entry, upstreamHeaders, rangeHeader, session, out, keepAlive);
+                                boolean ok = handleSinglePassThrough(entry, upstreamHeaders, rangeHeader, session, out, keepAlive, headersSent);
                                 if (!ok || !keepAlive) break;
                                 continue;
                             }
@@ -1155,20 +1355,31 @@ public final class MultiThreadStreamProxy {
                     boolean isTinyHeaderProbe = hasRange && reqStart == 0L && reqEnd >= 0L
                             && (reqEnd - reqStart + 1L) <= TINY_PROBE_LIMIT;
                     if (entry.rangeUnsupported || isTinyHeaderProbe) {
-                        boolean ok = handleSinglePassThrough(entry, upstreamHeaders, rangeHeader, session, out, keepAlive);
+                        boolean ok = handleSinglePassThrough(entry, upstreamHeaders, rangeHeader, session, out, keepAlive, headersSent);
                         if (!ok || !keepAlive) break;
                         continue;
                     }
 
-                    boolean ok = handleMultiThreadedGet(entry, upstreamHeaders, hasRange, reqStart, reqEnd, session, out, keepAlive);
+                    boolean ok = handleMultiThreadedGet(entry, upstreamHeaders, hasRange, reqStart, reqEnd, session, out, keepAlive, headersSent);
                     if (!ok || !keepAlive) break;
                 } catch (IOException ioe) {
                     session.cancel();
+                    if (!headersSent[0]) {
+                        if (!mStandaloneMode) {
+                            ExtPrefs.logE("MT proxy IO failed before headers: token=" + token
+                                    + " range=" + (rangeHeader != null ? rangeHeader : "none")
+                                    + " err=" + ioe.getClass().getSimpleName() + ": " + ioe.getMessage(), ioe);
+                        }
+                        sendError(out, 502, "Bad Gateway");
+                    }
                     break;
                 } catch (Throwable t) {
                     session.cancel();
                     if (!mStandaloneMode) {
                         ExtPrefs.logE("MT proxy request error: " + token, t);
+                    }
+                    if (!headersSent[0]) {
+                        sendError(out, 502, "Bad Gateway");
                     }
                     break;
                 } finally {
@@ -1182,7 +1393,8 @@ public final class MultiThreadStreamProxy {
     }
 
     private boolean handleHead(StreamEntry entry, Map<String, String> headers,
-                               ClientSession session, OutputStream out, boolean keepAlive) throws IOException {
+                               ClientSession session, OutputStream out, boolean keepAlive,
+                               boolean[] headersSent) throws IOException {
         if (entry.contentLength <= 0) {
             HttpResponse resp = openWithFailover(entry, headers, "bytes=0-0", session, 0, false);
             String ct = resp.header("content-type");
@@ -1199,13 +1411,15 @@ public final class MultiThreadStreamProxy {
         }
         sb.append("Accept-Ranges: bytes\r\n");
         sb.append("Connection: ").append(keepAlive ? "keep-alive" : "close").append("\r\n\r\n");
+        headersSent[0] = true;
         out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
         out.flush();
         return true;
     }
 
     private boolean handleSinglePassThrough(StreamEntry entry, Map<String, String> headers, String rangeHeader,
-                                            ClientSession session, OutputStream out, boolean keepAlive) throws IOException {
+                                            ClientSession session, OutputStream out, boolean keepAlive,
+                                            boolean[] headersSent) throws IOException {
         HttpResponse resp = openWithFailover(entry, headers, rangeHeader, session, 0, false);
         boolean canKeepAlive = false;
         try {
@@ -1234,6 +1448,7 @@ public final class MultiThreadStreamProxy {
                 sb.append("Content-Length: ").append(cl).append("\r\n");
             }
             sb.append("Connection: ").append(canKeepAlive ? "keep-alive" : "close").append("\r\n\r\n");
+            headersSent[0] = true;
             out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
 
             boolean upstreamClean = copyUpstreamBodyToClient(resp, out, session);
@@ -1253,7 +1468,7 @@ public final class MultiThreadStreamProxy {
     private boolean handleMultiThreadedGet(final StreamEntry entry, final Map<String, String> headers,
                                            boolean hasRange, long reqStart, long reqEnd,
                                            final ClientSession session, OutputStream out,
-                                           boolean keepAlive) throws IOException {
+                                           boolean keepAlive, boolean[] headersSent) throws IOException {
         final int threads = getThreads();
         final int chunkSize = getChunkBytes();
 
@@ -1282,6 +1497,7 @@ public final class MultiThreadStreamProxy {
                         sb.append("Content-Length: ").append(resp.contentLength).append("\r\n");
                     }
                     sb.append("Connection: ").append(canKeep ? "keep-alive" : "close").append("\r\n\r\n");
+                    headersSent[0] = true;
                     out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
                     boolean clean = copyUpstreamBodyToClient(resp, out, session);
                     out.flush();
@@ -1303,7 +1519,7 @@ public final class MultiThreadStreamProxy {
         }
 
         if (totalLen <= 0) {
-            return handleSinglePassThrough(entry, headers, hasRange ? ("bytes=" + reqStart + "-") : null, session, out, keepAlive);
+            return handleSinglePassThrough(entry, headers, hasRange ? ("bytes=" + reqStart + "-") : null, session, out, keepAlive, headersSent);
         }
 
         if (reqStart >= totalLen) {
@@ -1311,6 +1527,7 @@ public final class MultiThreadStreamProxy {
                     + "Content-Range: bytes */" + totalLen + "\r\n"
                     + "Content-Length: 0\r\n"
                     + "Connection: " + (keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
+            headersSent[0] = true;
             out.write(resp.getBytes(StandardCharsets.US_ASCII));
             out.flush();
             return keepAlive;
@@ -1339,6 +1556,7 @@ public final class MultiThreadStreamProxy {
         hdr.append("Content-Length: ").append(respLen).append("\r\n");
         hdr.append("Accept-Ranges: bytes\r\n");
         hdr.append("Connection: ").append(keepAlive ? "keep-alive" : "close").append("\r\n\r\n");
+        headersSent[0] = true;
         out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
 
         long t0 = System.nanoTime();
@@ -1408,21 +1626,61 @@ public final class MultiThreadStreamProxy {
                 sentBytes += toWrite;
             }
 
-            if (!mStandaloneMode && sentBytes >= 2 * 1024 * 1024) {
+            return keepAlive;
+        } finally {
+            if (!mStandaloneMode && sentBytes >= 1024 * 1024) {
                 long ms = Math.max(1L, (System.nanoTime() - t0) / 1000000L);
                 double mbps = (sentBytes / (1024.0 * 1024.0)) / (ms / 1000.0);
                 ExtPrefs.logI(String.format(Locale.US,
-                        "MT stream done: token=%s served=%.2fMB in %dms (%.2f MB/s, hedges=%d)",
+                        "MT stream %s: token=%s served=%.2fMB in %dms (%.2f MB/s, hedges=%d)",
+                        clientWriteFailed ? "stop" : "done",
                         entry.token, sentBytes / (1024.0 * 1024.0), ms, mbps, prefetcher.hedgesTriggered.get()));
             }
-            return keepAlive;
-        } finally {
             int rem = prefetcher.activeReaders.decrementAndGet();
             if (clientWriteFailed && isOpenEnded && rem <= 0) {
                 // Player aborted an open-ended stream (seek/pause/exit): cancel in-flight workers promptly
                 prefetcher.cancelInFlight();
             }
         }
+    }
+
+    private HostStats getHostStats(String host) {
+        if (host == null || host.isEmpty() || "?".equals(host)) return null;
+        String key = host.toLowerCase(Locale.ROOT);
+        HostStats st = mHostStats.get(key);
+        if (st == null) {
+            if (mHostStats.size() > 256) {
+                mHostStats.clear();
+            }
+            HostStats created = new HostStats();
+            HostStats prev = mHostStats.putIfAbsent(key, created);
+            st = prev != null ? prev : created;
+        }
+        return st;
+    }
+
+    /** Orders candidate indices starting from (baseIdx + startOffset) with healthy hosts ahead of cooled-down hosts. */
+    private int[] buildCandidateOrder(List<String> urls, int baseIdx, int startOffset) {
+        int n = urls.size();
+        int[] order = new int[n];
+        long now = System.currentTimeMillis();
+        int w = 0;
+        int[] cooled = new int[n];
+        int c = 0;
+        for (int i = 0; i < n; i++) {
+            int idx = (baseIdx + startOffset + i) % n;
+            String host = safeHost(urls.get(idx)).toLowerCase(Locale.ROOT);
+            HostStats st = mHostStats.get(host);
+            if (st != null && st.isCooledDown(now)) {
+                cooled[c++] = idx;
+            } else {
+                order[w++] = idx;
+            }
+        }
+        for (int i = 0; i < c; i++) {
+            order[w++] = cooled[i];
+        }
+        return order;
     }
 
     private byte[] fetchRangeBytes(StreamEntry entry, Map<String, String> headers,
@@ -1433,37 +1691,49 @@ public final class MultiThreadStreamProxy {
         IOException lastErr = null;
         List<String> urls = entry.urls;
         int urlCount = urls.size();
-        int maxAttempts = Math.max(MAX_RETRIES_PER_CHUNK, Math.min(urlCount, 4));
+        int maxAttempts = Math.max(MAX_RETRIES_PER_CHUNK, Math.min(urlCount, 5));
         int baseIdx = entry.preferredIdx.get();
+        int[] order = buildCandidateOrder(urls, baseIdx, attemptOffset);
 
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
             if (tracker != null && tracker.isCancelled()) {
                 throw new IOException("Chunk cancelled");
             }
-            int urlIdx = (baseIdx + attemptOffset + attempt) % urlCount;
+            int urlIdx = order[attempt % urlCount];
             String url = urls.get(urlIdx);
+            String host = safeHost(url);
+            HostStats stats = getHostStats(host);
             boolean forceFresh = (attempt == 0 && forceFreshFirst) || attempt > 0;
             HttpResponse resp = null;
+            long reqStartMs = System.currentTimeMillis();
             try {
-                resp = openHttp11(url, headers, rangeVal, tracker, forceFresh);
+                resp = openHttp11WithRefererFallback(entry, url, headers, rangeVal, tracker, forceFresh);
                 if (resp.code == 206) {
                     byte[] data = readExactOrEof(resp, expected, tracker);
                     if (data.length == expected) {
                         resp.finishReusable();
+                        if (stats != null) {
+                            stats.recordSuccess(data.length, Math.max(1L, System.currentTimeMillis() - reqStartMs));
+                        }
                         if (urlIdx != baseIdx && (attemptOffset > 0 || attempt > 0)) {
                             entry.preferredIdx.compareAndSet(baseIdx, urlIdx);
                         }
                         return data;
                     }
                     resp.abort();
-                    lastErr = new IOException("Short read " + data.length + "/" + expected);
+                    if (stats != null) stats.recordFailure();
+                    lastErr = new IOException("Short read " + data.length + "/" + expected + " on " + host);
                 } else {
                     int code = resp.code;
                     resp.abort();
-                    lastErr = new IOException("HTTP " + code + " for " + rangeVal + " on " + safeHost(url));
+                    if (stats != null) stats.recordFailure();
+                    lastErr = new IOException("HTTP " + code + " for " + rangeVal + " on " + host);
                 }
             } catch (IOException e) {
                 if (resp != null) resp.abort();
+                if (tracker == null || !tracker.isCancelled()) {
+                    if (stats != null) stats.recordFailure();
+                }
                 lastErr = e;
             }
         }
@@ -1477,35 +1747,161 @@ public final class MultiThreadStreamProxy {
         List<String> urls = entry.urls;
         int n = urls.size();
         int baseIdx = entry.preferredIdx.get();
+        int[] order = buildCandidateOrder(urls, baseIdx, startOffset);
+        StringBuilder errSummary = !mStandaloneMode ? new StringBuilder() : null;
+
         for (int i = 0; i < n; i++) {
             if (tracker != null && tracker.isCancelled()) {
                 throw new IOException("Session cancelled");
             }
-            int idx = (baseIdx + startOffset + i) % n;
+            int idx = order[i];
             String url = urls.get(idx);
+            String host = safeHost(url);
+            HostStats stats = getHostStats(host);
             HttpResponse resp = null;
             try {
-                resp = openHttp11(url, headers, rangeHeader, tracker, forceFresh || i > 0);
+                resp = openHttp11WithRefererFallback(entry, url, headers, rangeHeader, tracker, forceFresh || i > 0);
                 if (resp.code == 200 || resp.code == 206) {
+                    if (stats != null) stats.recordSuccess(0L, 1L);
                     if (idx != baseIdx) {
                         entry.preferredIdx.compareAndSet(baseIdx, idx);
                     }
                     return resp;
                 }
-                lastErr = new IOException("Upstream HTTP " + resp.code + " on " + safeHost(url));
+                int code = resp.code;
                 resp.abort();
+                if (stats != null) stats.recordFailure();
+                lastErr = new IOException("Upstream HTTP " + code + " on " + host);
+                if (errSummary != null) {
+                    if (errSummary.length() > 0) errSummary.append("; ");
+                    errSummary.append(host).append(":HTTP").append(code);
+                }
             } catch (IOException e) {
                 if (resp != null) resp.abort();
+                if (tracker == null || !tracker.isCancelled()) {
+                    if (stats != null) stats.recordFailure();
+                }
                 lastErr = e;
+                if (errSummary != null) {
+                    if (errSummary.length() > 0) errSummary.append("; ");
+                    errSummary.append(host).append(':').append(e.getClass().getSimpleName());
+                    if (e.getMessage() != null && !e.getMessage().isEmpty()) {
+                        String msg = e.getMessage();
+                        errSummary.append('(').append(msg.length() > 60 ? msg.substring(0, 60) : msg).append(')');
+                    }
+                }
             }
         }
+        if (errSummary != null && errSummary.length() > 0) {
+            ExtPrefs.logE("MT upstream all failed: token=" + entry.token + " range=" + rangeHeader + " -> " + errSummary.toString(), null);
+        }
         throw lastErr != null ? lastErr : new IOException("All upstream URLs failed");
+    }
+
+    private HttpResponse openHttp11WithRefererFallback(StreamEntry entry, String urlStr,
+                                                       Map<String, String> baseHeaders,
+                                                       String rangeHeader, ConnTracker tracker,
+                                                       boolean forceFresh) throws IOException {
+        Map<String, String> effective = resolveHeadersForUpstream(entry, urlStr, baseHeaders);
+        HttpResponse resp = openHttp11(urlStr, effective, rangeHeader, tracker, forceFresh);
+        if (resp.code == 403 && entry.refererMode == StreamEntry.REF_AUTO) {
+            boolean hadRef = effective.containsKey("Referer");
+            drainSmallAndFinish(resp);
+            Map<String, String> flipped = new HashMap<String, String>(effective);
+            if (hadRef) {
+                flipped.remove("Referer");
+            } else {
+                flipped.put("Referer", DEFAULT_REFERER);
+            }
+            HttpResponse retryResp = openHttp11(urlStr, flipped, rangeHeader, tracker, false);
+            if (retryResp.code == 200 || retryResp.code == 206) {
+                entry.refererMode = hadRef ? StreamEntry.REF_NONE : StreamEntry.REF_BILI;
+                if (!mStandaloneMode) {
+                    ExtPrefs.logI("MT 403 auto-healed (" + (hadRef ? "removed Referer" : "added Referer")
+                            + ") on " + safeHost(urlStr));
+                }
+                return retryResp;
+            }
+            return retryResp;
+        }
+        return resp;
+    }
+
+    private static Map<String, String> resolveHeadersForUpstream(StreamEntry entry, String urlStr,
+                                                                 Map<String, String> baseHeaders) {
+        int mode = entry.refererMode;
+        boolean hasRef = baseHeaders.containsKey("Referer");
+        if (mode == StreamEntry.REF_NONE) {
+            if (!hasRef) return baseHeaders;
+            Map<String, String> out = new HashMap<String, String>(baseHeaders);
+            out.remove("Referer");
+            return out;
+        }
+        if (mode == StreamEntry.REF_BILI) {
+            if (hasRef) return baseHeaders;
+            Map<String, String> out = new HashMap<String, String>(baseHeaders);
+            out.put("Referer", DEFAULT_REFERER);
+            return out;
+        }
+        // REF_AUTO: respect client's Referer if explicitly sent; otherwise ONLY inject Web Referer
+        // for platform=pc/html5 URLs! Android PlayViewUnite/PlayView URLs (platform=android) must
+        // NOT send Referer: https://www.bilibili.com/ or Bilibili UPOS returns HTTP 403 (x-error=5).
+        if (!hasRef && urlNeedsWebReferer(urlStr)) {
+            Map<String, String> out = new HashMap<String, String>(baseHeaders);
+            out.put("Referer", DEFAULT_REFERER);
+            return out;
+        }
+        return baseHeaders;
+    }
+
+    public static boolean urlNeedsWebReferer(String url) {
+        if (url == null) return false;
+        int qIdx = url.indexOf('?');
+        if (qIdx < 0) return false;
+        int hIdx = url.indexOf('#', qIdx + 1);
+        String query = (hIdx >= 0) ? url.substring(qIdx + 1, hIdx) : url.substring(qIdx + 1);
+        if (query.isEmpty()) return false;
+        String[] pairs = query.split("&", -1);
+        for (String pair : pairs) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            if ("platform".equalsIgnoreCase(pair.substring(0, eq))) {
+                String val = pair.substring(eq + 1).toLowerCase(Locale.ROOT);
+                return "pc".equals(val) || "html5".equals(val);
+            }
+        }
+        return false;
     }
 
     private HttpResponse openHttp11(String urlStr, Map<String, String> headers,
                                     String rangeHeader, ConnTracker tracker,
                                     boolean forceFresh) throws IOException {
+        // Fast path: reuse cached 302 redirect destination (avoids 1 extra RTT per chunk!)
+        CachedRedirect cached = mRedirectCache.get(urlStr);
+        if (cached != null) {
+            if (System.currentTimeMillis() < cached.expiresAtMs) {
+                HttpResponse cachedResp = null;
+                try {
+                    cachedResp = executeSingleHttp11(cached.targetUrl, headers, rangeHeader, tracker, forceFresh);
+                    if (cachedResp.code == 200 || cachedResp.code == 206) {
+                        return cachedResp;
+                    }
+                    cachedResp.abort();
+                    mRedirectCache.remove(urlStr, cached);
+                } catch (IOException e) {
+                    if (cachedResp != null) cachedResp.abort();
+                    mRedirectCache.remove(urlStr, cached);
+                    if (tracker != null && tracker.isCancelled()) {
+                        throw e;
+                    }
+                }
+            } else {
+                mRedirectCache.remove(urlStr, cached);
+            }
+        }
+
         String current = urlStr;
+        boolean redirected = false;
         for (int redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
             if (tracker != null && tracker.isCancelled()) {
                 throw new IOException("Session cancelled");
@@ -1519,8 +1915,15 @@ public final class MultiThreadStreamProxy {
                     throw new IOException("Redirect without Location header");
                 }
                 current = new URL(new URL(current), loc).toString();
+                redirected = true;
                 forceFresh = false; // Allow pooling on redirect destination too
                 continue;
+            }
+            if (redirected && (code == 200 || code == 206)) {
+                if (mRedirectCache.size() >= MAX_REDIRECT_CACHE) {
+                    mRedirectCache.clear();
+                }
+                mRedirectCache.put(urlStr, new CachedRedirect(current, System.currentTimeMillis() + REDIRECT_CACHE_TTL_MS));
             }
             return resp;
         }
@@ -1530,27 +1933,12 @@ public final class MultiThreadStreamProxy {
     private HttpResponse executeSingleHttp11(String urlStr, Map<String, String> headers,
                                              String rangeHeader, ConnTracker tracker,
                                              boolean forceFresh) throws IOException {
-        URI uri;
-        try {
-            uri = URI.create(urlStr);
-        } catch (Throwable t) {
-            throw new IOException("Invalid URL: " + urlStr, t);
-        }
-        String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "http";
-        String host = uri.getHost();
-        if (host == null || host.isEmpty()) {
-            throw new IOException("URL missing host: " + urlStr);
-        }
-        int port = uri.getPort();
-        if (port <= 0) {
-            port = "https".equals(scheme) ? 443 : 80;
-        }
-        String rawPath = uri.getRawPath();
-        if (rawPath == null || rawPath.isEmpty()) rawPath = "/";
-        String rawQuery = uri.getRawQuery();
-        String target = (rawQuery != null && !rawQuery.isEmpty()) ? (rawPath + "?" + rawQuery) : rawPath;
-        boolean defaultPort = ("https".equals(scheme) && port == 443) || ("http".equals(scheme) && port == 80);
-        String hostHeader = defaultPort ? host : (host + ":" + port);
+        UrlParts parts = parseUrlParts(urlStr);
+        String scheme = parts.scheme;
+        String host = parts.host;
+        int port = parts.port;
+        String target = parts.target;
+        String hostHeader = parts.hostHeader;
 
         // Allow 1 transparent retry if a pooled idle keep-alive socket was closed remotely by the CDN
         for (int tryIdx = 0; tryIdx < 2; tryIdx++) {
@@ -1804,20 +2192,40 @@ public final class MultiThreadStreamProxy {
         Map<String, String> out = new HashMap<String, String>();
         String ua = reqHeaders.get("user-agent");
         out.put("User-Agent", (ua != null && !ua.isEmpty()) ? ua : DEFAULT_UA);
+        // Only forward Referer if the player actually sent one; never unconditionally fabricate
+        // a web Referer because Bilibili UPOS rejects platform=android URLs with web Referer (403 x-error=5).
         String ref = reqHeaders.get("referer");
-        out.put("Referer", (ref != null && !ref.isEmpty()) ? ref : DEFAULT_REFERER);
+        if (ref != null && !ref.isEmpty()) {
+            out.put("Referer", ref);
+        }
         String cookie = reqHeaders.get("cookie");
         if (cookie != null && !cookie.isEmpty()) {
             out.put("Cookie", cookie);
         }
+        String origin = reqHeaders.get("origin");
+        if (origin != null && !origin.isEmpty()) {
+            out.put("Origin", origin);
+        }
         return out;
     }
 
-    private static String extractToken(String rawPath) {
+    private static String normalizeRequestPath(String rawPath) {
         if (rawPath == null) return null;
-        int q = rawPath.indexOf('?');
-        String path = q >= 0 ? rawPath.substring(0, q) : rawPath;
-        if (!path.startsWith("/mt/")) return null;
+        String p = rawPath;
+        // Support absolute-form request-target (e.g. "http://127.0.0.1:port/mt/...")
+        if (p.startsWith("http://") || p.startsWith("https://")) {
+            int schemeEnd = p.indexOf("://");
+            int slash = p.indexOf('/', schemeEnd + 3);
+            if (slash < 0) return null;
+            p = p.substring(slash);
+        }
+        int q = p.indexOf('?');
+        return q >= 0 ? p.substring(0, q) : p;
+    }
+
+    private static String extractToken(String rawPath) {
+        String path = normalizeRequestPath(rawPath);
+        if (path == null || !path.startsWith("/mt/")) return null;
         int restStart = 4;
         int slash = path.indexOf('/', restStart);
         String seg = slash > restStart ? path.substring(restStart, slash) : path.substring(restStart);
@@ -1826,10 +2234,8 @@ public final class MultiThreadStreamProxy {
     }
 
     private static int extractRetryShift(String rawPath) {
-        if (rawPath == null) return 0;
-        int q = rawPath.indexOf('?');
-        String path = q >= 0 ? rawPath.substring(0, q) : rawPath;
-        if (!path.startsWith("/mt/")) return 0;
+        String path = normalizeRequestPath(rawPath);
+        if (path == null || !path.startsWith("/mt/")) return 0;
         int restStart = 4;
         int slash = path.indexOf('/', restStart);
         String seg = slash > restStart ? path.substring(restStart, slash) : path.substring(restStart);
@@ -1842,13 +2248,101 @@ public final class MultiThreadStreamProxy {
         }
     }
 
+    private static UrlParts parseUrlParts(String urlStr) throws IOException {
+        try {
+            URI uri = URI.create(urlStr);
+            String host = uri.getHost();
+            if (host != null && !host.isEmpty()) {
+                String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "http";
+                int port = uri.getPort();
+                if (port <= 0) port = "https".equals(scheme) ? 443 : 80;
+                String rawPath = uri.getRawPath();
+                if (rawPath == null || rawPath.isEmpty()) rawPath = "/";
+                String rawQuery = uri.getRawQuery();
+                String target = (rawQuery != null && !rawQuery.isEmpty()) ? (rawPath + "?" + rawQuery) : rawPath;
+                boolean defaultPort = ("https".equals(scheme) && port == 443) || ("http".equals(scheme) && port == 80);
+                String hostHeader = defaultPort ? host : (host + ":" + port);
+                return new UrlParts(scheme, host, port, target, hostHeader);
+            }
+        } catch (Throwable ignored) {}
+        // Lenient fallback via java.net.URL for unescaped query characters (e.g., '|', '{', '}')
+        try {
+            URL u = new URL(urlStr);
+            String scheme = u.getProtocol() != null ? u.getProtocol().toLowerCase(Locale.ROOT) : "http";
+            String host = u.getHost();
+            if (host == null || host.isEmpty()) {
+                throw new IOException("URL missing host: " + urlStr);
+            }
+            int port = u.getPort();
+            if (port <= 0) port = "https".equals(scheme) ? 443 : 80;
+            String file = u.getFile();
+            if (file == null || file.isEmpty()) file = "/";
+            if (!file.startsWith("/")) file = "/" + file;
+            boolean defaultPort = ("https".equals(scheme) && port == 443) || ("http".equals(scheme) && port == 80);
+            String hostHeader = defaultPort ? host : (host + ":" + port);
+            return new UrlParts(scheme, host, port, file, hostHeader);
+        } catch (IOException ioe) {
+            throw ioe;
+        } catch (Throwable t) {
+            throw new IOException("Invalid URL: " + urlStr, t);
+        }
+    }
+
+    private static SSLSocketFactory getPermissiveSslSocketFactory() throws IOException {
+        SSLSocketFactory f = sPermissiveSslFactory;
+        if (f != null) return f;
+        synchronized (MultiThreadStreamProxy.class) {
+            if (sPermissiveSslFactory != null) return sPermissiveSslFactory;
+            try {
+                TrustManager[] trustAll = new TrustManager[]{
+                        new X509TrustManager() {
+                            @Override
+                            public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+                            @Override
+                            public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+                            @Override
+                            public X509Certificate[] getAcceptedIssuers() {
+                                return new X509Certificate[0];
+                            }
+                        }
+                };
+                SSLContext ctx = SSLContext.getInstance("TLS");
+                ctx.init(null, trustAll, new SecureRandom());
+                sPermissiveSslFactory = ctx.getSocketFactory();
+                return sPermissiveSslFactory;
+            } catch (Throwable t) {
+                throw new IOException("Failed to init permissive SSLContext: " + t.getMessage(), t);
+            }
+        }
+    }
+
+    private static String summarizeHosts(List<String> urls) {
+        if (urls == null || urls.isEmpty()) return "[]";
+        StringBuilder sb = new StringBuilder("[");
+        Set<String> shown = new HashSet<String>();
+        for (String u : urls) {
+            String h = safeHost(u);
+            if (shown.add(h)) {
+                if (shown.size() > 1) sb.append(',');
+                sb.append(h);
+                if (shown.size() >= 6) break;
+            }
+        }
+        sb.append("](").append(urls.size()).append(')');
+        return sb.toString();
+    }
+
     private static String safeHost(String url) {
+        if (url == null) return "?";
         try {
             String h = URI.create(url).getHost();
-            return h != null ? h : "?";
-        } catch (Throwable t) {
-            return "?";
-        }
+            if (h != null && !h.isEmpty()) return h;
+        } catch (Throwable ignored) {}
+        try {
+            String h = new URL(url).getHost();
+            if (h != null && !h.isEmpty()) return h;
+        } catch (Throwable ignored) {}
+        return "?";
     }
 
     private static String readLine(InputStream in) throws IOException {

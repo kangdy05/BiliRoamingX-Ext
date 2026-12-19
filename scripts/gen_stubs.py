@@ -421,18 +421,71 @@ public class DashItem {
     public void addAllBackupUrl(Iterable<String> it) {}
 }
 """,
+    "com/bapis/bilibili/playershared/StreamSolution.java": """package com.bapis.bilibili.playershared;
+import java.util.List;
+public class StreamSolution {
+    public List<Stream> getStreamListList() { return null; }
+}
+""",
+    "com/bapis/bilibili/playershared/DolbyItem.java": """package com.bapis.bilibili.playershared;
+import java.util.List;
+public class DolbyItem {
+    public List<DashItem> getAudioList() { return null; }
+}
+""",
+    "com/bapis/bilibili/playershared/LossLessItem.java": """package com.bapis.bilibili.playershared;
+public class LossLessItem {
+    public boolean hasAudio() { return false; }
+    public DashItem getAudio() { return null; }
+}
+""",
+    "com/bapis/bilibili/playershared/AIAudioItem.java": """package com.bapis.bilibili.playershared;
+import java.util.List;
+public class AIAudioItem {
+    public List<DashItem> getAudioInfoList() { return null; }
+}
+""",
+    "com/bapis/bilibili/playershared/AIAudio.java": """package com.bapis.bilibili.playershared;
+import java.util.List;
+public class AIAudio {
+    public List<AIAudioItem> getAiAudioItemsList() { return null; }
+}
+""",
     "com/bapis/bilibili/playershared/VodInfo.java": """package com.bapis.bilibili.playershared;
 import java.util.List;
+import java.util.Map;
 public class VodInfo {
     public List<Stream> getStreamListList() { return null; }
+    public Map<String, StreamSolution> getSolutionMap() { return null; }
     public List<DashItem> getDashAudioList() { return null; }
+    public boolean hasDolby() { return false; }
+    public DolbyItem getDolby() { return null; }
+    public boolean hasLossLessItem() { return false; }
+    public LossLessItem getLossLessItem() { return null; }
+    public boolean hasAiAudio() { return false; }
+    public AIAudio getAiAudio() { return null; }
+}
+""",
+    "com/bapis/bilibili/playershared/FragmentVideoInfo.java": """package com.bapis.bilibili.playershared;
+public class FragmentVideoInfo {
+    public boolean hasVodInfo() { return false; }
+    public VodInfo getVodInfo() { return null; }
+}
+""",
+    "com/bapis/bilibili/playershared/FragmentVideo.java": """package com.bapis.bilibili.playershared;
+import java.util.List;
+public class FragmentVideo {
+    public List<FragmentVideoInfo> getVideosList() { return null; }
 }
 """,
     "com/bapis/bilibili/app/playerunite/v1/PlayViewUniteReply.java": """package com.bapis.bilibili.app.playerunite.v1;
+import com.bapis.bilibili.playershared.FragmentVideo;
 import com.bapis.bilibili.playershared.VodInfo;
 public class PlayViewUniteReply {
     public boolean hasVodInfo() { return false; }
     public VodInfo getVodInfo() { return null; }
+    public boolean hasFragmentVideo() { return false; }
+    public FragmentVideo getFragmentVideo() { return null; }
 }
 """,
     "com/bapis/bilibili/app/playurl/v1/DashVideo.java": """package com.bapis.bilibili.app.playurl.v1;
@@ -469,10 +522,22 @@ public class Stream {
     public SegmentVideo getSegmentVideo() { return null; }
 }
 """,
+    "com/bapis/bilibili/app/playurl/v1/DashItem.java": """package com.bapis.bilibili.app.playurl.v1;
+import java.util.List;
+public class DashItem {
+    public int getBandwidth() { return 0; }
+    public String getBaseUrl() { return ""; }
+    public void setBaseUrl(String s) {}
+    public List<String> getBackupUrlList() { return null; }
+    public void clearBackupUrl() {}
+    public void addAllBackupUrl(Iterable<String> it) {}
+}
+""",
     "com/bapis/bilibili/app/playurl/v1/VideoInfo.java": """package com.bapis.bilibili.app.playurl.v1;
 import java.util.List;
 public class VideoInfo {
     public List<Stream> getStreamListList() { return null; }
+    public List<DashItem> getDashAudioList() { return null; }
 }
 """,
     "com/bapis/bilibili/app/playurl/v1/PlayViewReply.java": """package com.bapis.bilibili.app.playurl.v1;
